@@ -19,11 +19,35 @@ const esc = (s) => String(s == null ? '' : s).replace(/[<>&]/g, c => ({ '<': '&l
 // the team) and hosting-platform status mail (Render). The message still lands in
 // the inbox; we just skip the email nudge so real client mail isn't buried.
 const NOTIFY_SKIP_SENDERS = ['johnwithmattsmithteam@gmail.com', 'mattsmithremax@gmail.com', 'matt@mattsmithteam.com']
+
+// Transaction partners, not leads. Escrow, title, lenders and inspectors email
+// constantly during a deal and every one of those raised a "<name> replied to your
+// email" nudge with an Open Lead Profile button, which is wrong: they are not leads
+// and the thread is already in Matt's own mailbox (Leon, 2026-11-30, Cherryl Kennedy
+// at At Your Service Escrow). The message STILL lands in the Hub Inbox; only the
+// email nudge is skipped.
+//
+// A bare domain matches anybody at that company, so a colleague of Cherryl's does not
+// reopen this. Add more from Settings without a deploy via the app_settings key
+// `inbox_notify_skip_senders` (comma separated, addresses or bare domains).
+const NOTIFY_SKIP_PARTNERS = ['atyourserviceescrow.com']
+
+function notifySkipList() {
+  let extra = []
+  try { extra = String(getSetting('inbox_notify_skip_senders', '') || '').split(/[,;\s]+/) } catch {}
+  return [...NOTIFY_SKIP_SENDERS, ...NOTIFY_SKIP_PARTNERS, ...extra]
+    .map(e => String(e || '').toLowerCase().trim()).filter(Boolean)
+}
+
 function skipInboxNotify(fromEmail, subject, client) {
   const from = String(fromEmail || '').toLowerCase().trim()
   const cname = `${client?.first_name || ''} ${client?.last_name || ''}`.toLowerCase()
   const subj = String(subject || '').toLowerCase()
-  if (NOTIFY_SKIP_SENDERS.includes(from)) return true                 // our own ops mail
+  const domain = from.includes('@') ? from.split('@').pop() : ''
+  // An entry with an @ must match the whole address; one without is a domain.
+  for (const entry of notifySkipList()) {
+    if (entry.includes('@') ? entry === from : (domain === entry || domain.endsWith('.' + entry))) return true
+  }
   if (/john with the matt smith team/.test(cname)) return true        // matched to John's record
   if (/@?(render\.com|onrender\.com)/.test(from)) return true         // Render platform mail
   if (/server failure|exited with status|render\.com|onrender\.com|deploy (failed|succeeded|live)/.test(subj)) return true
