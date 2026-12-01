@@ -787,6 +787,22 @@ export async function initDb() {
   `)
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_status ON communications(status, occurred_at DESC)') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_client ON communications(client_id, occurred_at DESC)') } catch {}
+  // INBOX INDEXES (Leon, 2026-12-01). Every Inbox query filters on `direction` first, and
+  // nothing indexed it, so the list and the counts each scanned all 151k communications.
+  // The Inbox re-polls every 45s (and again on every SSE 'changed' event), so an open tab
+  // was making the server read the largest table end to end several times a minute. On a
+  // 1.85 GB database with 2 GB of RAM that read comes off Render's network disk, and
+  // better-sqlite3 is synchronous, so it stalls EVERY request including static files.
+  // Measured on a copy matched to production (150,138 comms / 48,366 clients):
+  //     inbox list   44.9ms -> 1.2ms      sent list   44.3ms -> 1.4ms
+  //     inbox_total  36.8ms -> 2.2ms      unread/by-channel unchanged at 0.1ms
+  // BOTH indexes are required together. With idx_comm_dir_time alone the planner switched
+  // the unread counts off idx_comm_status onto it and they went 0.1ms -> 139ms. The
+  // (direction, status) index is a COVERING index for those counts, which keeps them fast.
+  // Verified in that state deliberately: this database has no sqlite_stat1 (nothing runs
+  // ANALYZE), so the plans above are the ones production will actually get.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_dir_time ON communications(direction, occurred_at DESC)') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_dir_status ON communications(direction, status)') } catch {}
   // Communications metadata for the full CRM comms center (2026-08-19). Safe,
   // additive migrations — each is a no-op if the column already exists.
   for (const [col, type] of [
