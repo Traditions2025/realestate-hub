@@ -30,16 +30,39 @@ router.get('/status-counts', (req, res) => {
 })
 
 // Counts for the Clients page "Smart Lists" tabs (server-computed segments).
+// These are the BADGE NUMBERS beside each smart list, and there are 33 of them. Each is
+// its own COUNT(*) over all 46k leads, so the set cost ~1.6s of pure scanning — and it
+// ran on EVERY mount of the Clients tab, before anyone had clicked a single list. That
+// made landing on the tab feel slow even when the lead list itself was fast.
+//
+// They are counts on a sidebar, not a transaction: a couple of minutes stale is fine,
+// and the lists themselves are always computed live when you actually open one. So the
+// whole set is computed once and reused. ?timing=1 deliberately bypasses the cache so
+// the diagnostic still measures real work (Leon, 2026-12-01).
+const SMART_COUNT_TTL_MS = 2 * 60 * 1000
+let _smartCounts = { at: 0, data: null }
+
 router.get('/smart-lists', (req, res) => {
-  const out = {}
   // ?timing=1 reports how long each count takes. "The page is slow" is not a diagnosis;
   // this says WHICH list is slow, which is the only way to fix the right one.
   const timing = req.query.timing === '1' ? {} : null
+
+  if (!timing && _smartCounts.data && Date.now() - _smartCounts.at < SMART_COUNT_TTL_MS) {
+    res.set('X-Cache', 'hit')
+    res.set('X-Cache-Age-Ms', String(Date.now() - _smartCounts.at))
+    return res.json(_smartCounts.data)
+  }
+
+  const out = {}
   for (const key of Object.keys(SMART_LIST_SQL)) {
     const t0 = Date.now()
     try { out[key] = db.get(`SELECT COUNT(*) n FROM clients WHERE merged_into IS NULL AND ${SMART_LIST_SQL[key]}`).n }
     catch (e) { out[key] = 0 }
     if (timing) timing[key] = Date.now() - t0
+  }
+  if (!timing) {
+    _smartCounts = { at: Date.now(), data: out }
+    res.set('X-Cache', 'miss')
   }
   res.json(timing ? { counts: out, ms: timing,
     total_ms: Object.values(timing).reduce((a, b) => a + b, 0),
@@ -1038,14 +1061,26 @@ router.get('/', (req, res) => {
   const offset = Number(req.query.offset) || 0
   const { where, params } = buildClientFilter(req.query)
 
-  const sortKey = req.query.sort || 'recent_activity'
-  const orderBy = SORT_OPTIONS[sortKey] || SORT_OPTIONS.recent_activity
+  // Default sort is "last visited the website", not "record last changed". The old
+  // default (recent_activity = sierra_update_date) moved whenever anything touched the
+  // row at all — our own Sierra sync, a tag edit, an AI state change — so the top of the
+  // list had little to do with who was actually on the site. last_fub_activity_at is the
+  // real visit feed ("Visited Website" / "Viewed Property") and is what the UI already
+  // labels "Last Visit" (John, 2026-12-01).
+  const sortKey = req.query.sort || 'recent_fub_visit'
+  const orderBy = SORT_OPTIONS[sortKey] || SORT_OPTIONS.recent_fub_visit
 
-  const total = db.get(`SELECT COUNT(*) as c FROM clients${where}`, params).c
+  // COUNT(*) over the whole filtered set is a full table scan that NO index can serve.
+  // Once the sort indexes landed it was ~95% of this route's remaining work (17ms of
+  // 18ms locally). The browser needs it only for "N remaining" and "Select All Matched",
+  // and it cannot change while you page through the SAME filters — so compute it on the
+  // first page and let "Load more" reuse it. When skipped the header is omitted entirely
+  // (not sent as 0), and the client keeps the figure it already has.
+  const total = offset === 0 ? db.get(`SELECT COUNT(*) as c FROM clients${where}`, params).c : null
   const rows = db.all(`SELECT *${COMM_RECENCY_SELECT} FROM clients${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
     [...params, limit, offset])
 
-  res.set('X-Total-Count', String(total))
+  if (total !== null) res.set('X-Total-Count', String(total))
   res.set('X-Page-Limit', String(limit))
   res.set('X-Page-Offset', String(offset))
   res.json(rows)

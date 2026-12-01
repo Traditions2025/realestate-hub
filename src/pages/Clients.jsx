@@ -800,7 +800,21 @@ export default function Clients() {
     email_opened: '', email_clicked: '',    // '' | 'ever' | 'never' | N days
     email_opens_min: '', email_clicks_min: '',
   })
-  const [sortBy, setSortBy] = useState(() => localStorage.getItem('clients_sort') || 'recent_activity')
+  // Default is now "Most Recent Web Visit", i.e. who was actually on the site last.
+  // The old default sorted by sierra_update_date = when the RECORD last changed, which
+  // our own syncs and tag edits kept bumping (John, 2026-12-01).
+  // The saved preference has to be migrated once or nobody would ever see the new
+  // default — their browser still holds 'recent_activity'. The _v2 flag makes it a
+  // one-time move: anyone who deliberately picks another sort afterwards keeps it, and
+  // picking 'recent_activity' on purpose is no longer overridden.
+  const [sortBy, setSortBy] = useState(() => {
+    const saved = localStorage.getItem('clients_sort')
+    if (!localStorage.getItem('clients_sort_v2')) {
+      try { localStorage.setItem('clients_sort_v2', '1') } catch {}
+      if (!saved || saved === 'recent_activity') return 'recent_fub_visit'
+    }
+    return saved || 'recent_fub_visit'
+  })
   useEffect(() => { localStorage.setItem('clients_sort', sortBy) }, [sortBy])
   const [filterPanelOpen, setFilterPanelOpen] = useState(false)
   const [filterOptions, setFilterOptions] = useState({ zips: [], cities: [], sources: [], tags: [], viewed_cities: [] })
@@ -1050,9 +1064,12 @@ export default function Clients() {
     const seq = ++loadSeq.current
     api.getClientsPaged(buildLoadParams()).then(({ rows, total }) => {
       if (seq !== loadSeq.current) return  // a newer filter change superseded this — ignore stale response
+      // offset is 0 here so the server always sends the count; the fallback is only
+      // belt-and-braces against a proxy stripping the header.
+      const t = total === null ? rows.length : total
       setItems(rows)
-      setTotalCount(total)
-      setHasMore(rows.length < total)
+      setTotalCount(t)
+      setHasMore(rows.length < t)
       setFirstLoad(false)
       setLoadError(false)
     }).catch(() => { setFirstLoad(false); setLoadError(true) })
@@ -1065,9 +1082,12 @@ export default function Clients() {
     // (Earlier this was rebuilding from scratch and dropping advanced filters → load-more was returning unfiltered results.)
     const params = { ...buildLoadParams(), offset: items.length }
     api.getClientsPaged(params).then(({ rows, total }) => {
+      // The server skips the COUNT(*) past the first page, so total is null here and we
+      // keep the figure page 1 gave us. It cannot have changed: same filters, same set.
+      const t = total === null ? totalCount : total
       setItems(prev => [...prev, ...rows])
-      setTotalCount(total)
-      setHasMore(items.length + rows.length < total)
+      setTotalCount(t)
+      setHasMore(items.length + rows.length < t)
       setLoadingMore(false)
     }).catch(() => setLoadingMore(false))
   }
