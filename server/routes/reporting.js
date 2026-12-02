@@ -297,4 +297,95 @@ router.get('/comms', (req, res) => {
   })
 })
 
+// ---- Email health by lead status (Leon, 2026-12-02) ----
+// One question per column: of the people at this status, who can we actually email,
+// who have we never emailed, who have we emailed that has never once opened, and
+// whose address is dead. Matt's past-client review needed exactly this and there was
+// no way to see it in the Hub, so it lives here now.
+//
+// Bases, so every number can be tied back to a Clients-tab filter:
+//  - merged_into IS NULL, the same basis the Clients tab filters on. The status tabs
+//    there come from /status-counts, which counts merged duplicates too and so reads
+//    about 2,300 higher. These are real people.
+//  - "reachable" = has an address, email_status is not WrongAddress / ReportedAsSpam /
+//    OptedOut, and marketing_email_opt_out is not set. That is email health only and
+//    says nothing about whether we SHOULD email them, which is why junk, do-not-contact
+//    and archived are grouped out of the headline rollup instead of counted in it.
+//  - "ever emailed" is MAX(occurred_at) over outgoing email in the communications feed,
+//    the same source behind the Clients tab's "Last Email Sent" column, so the two
+//    always agree. Deliberately NOT the clients-tab filter last_email_days=3650, which
+//    misses 38 leads whose only email rows carry a date older than the window.
+//  - opened / clicked count PEOPLE who have ever opened or clicked, not sends. A
+//    per-send open rate is a different number and belongs on the campaign pages.
+//
+// The outgoing email is folded up ONCE in a CTE and joined, rather than a correlated
+// subquery per client. At 46k clients that would be 46k index probes into the largest
+// table on a database far bigger than this instance's RAM, and better-sqlite3 is
+// synchronous, so it would freeze every other request while it ran.
+const EH_REACHABLE = `c.email IS NOT NULL AND TRIM(c.email) != ''
+  AND COALESCE(c.email_status,'') NOT IN ('WrongAddress','ReportedAsSpam','OptedOut')
+  AND COALESCE(c.marketing_email_opt_out,0) = 0`
+const EH_SENT = `em.last_out IS NOT NULL`
+const EH_SUPPRESSED = ['junk', 'donotcontact', 'archived']
+
+router.get('/email-health', (_req, res) => {
+  try {
+    const rows = db.all(`WITH em AS (
+        SELECT client_id, MAX(occurred_at) AS last_out
+        FROM communications
+        WHERE direction = 'outgoing' AND channel = 'email' AND client_id IS NOT NULL
+        GROUP BY client_id
+      )
+      SELECT
+        COALESCE(NULLIF(TRIM(c.status),''),'(no status)') AS status,
+        COUNT(*) AS total,
+        SUM(CASE WHEN c.email IS NULL OR TRIM(c.email) = '' THEN 1 ELSE 0 END) AS no_address,
+        SUM(CASE WHEN c.email_status = 'WrongAddress' THEN 1 ELSE 0 END) AS bad_address,
+        SUM(CASE WHEN c.email_status = 'ReportedAsSpam' THEN 1 ELSE 0 END) AS spam_complaint,
+        SUM(CASE WHEN COALESCE(c.marketing_email_opt_out,0) = 1 OR c.email_status = 'OptedOut' THEN 1 ELSE 0 END) AS opted_out,
+        SUM(CASE WHEN c.email_status = 'Unknown' THEN 1 ELSE 0 END) AS unvalidated,
+        SUM(CASE WHEN ${EH_REACHABLE} THEN 1 ELSE 0 END) AS reachable,
+        SUM(CASE WHEN ${EH_REACHABLE} AND NOT ${EH_SENT} THEN 1 ELSE 0 END) AS never_emailed,
+        SUM(CASE WHEN ${EH_REACHABLE} AND ${EH_SENT} THEN 1 ELSE 0 END) AS emailed,
+        SUM(CASE WHEN ${EH_REACHABLE} AND ${EH_SENT} AND COALESCE(c.email_open_count,0) = 0 THEN 1 ELSE 0 END) AS emailed_never_opened,
+        SUM(CASE WHEN ${EH_REACHABLE} AND COALESCE(c.email_open_count,0) > 0 THEN 1 ELSE 0 END) AS opened,
+        SUM(CASE WHEN ${EH_REACHABLE} AND COALESCE(c.email_click_count,0) > 0 THEN 1 ELSE 0 END) AS clicked,
+        SUM(CASE WHEN ${EH_REACHABLE} AND substr(em.last_out,1,10) >= date('now','-30 days') THEN 1 ELSE 0 END) AS emailed_30d,
+        SUM(CASE WHEN ${EH_REACHABLE} AND substr(em.last_out,1,10) >= date('now','-90 days') THEN 1 ELSE 0 END) AS emailed_90d
+      FROM clients c
+      LEFT JOIN em ON em.client_id = c.id
+      WHERE c.merged_into IS NULL
+      GROUP BY COALESCE(NULLIF(TRIM(c.status),''),'(no status)')
+      ORDER BY total DESC`)
+
+    const derive = (r) => {
+      r.open_pct = r.emailed ? Math.round(r.opened / r.emailed * 1000) / 10 : null
+      r.click_pct = r.emailed ? Math.round(r.clicked / r.emailed * 1000) / 10 : null
+      r.reach_pct = r.reachable ? Math.round(r.emailed_30d / r.reachable * 1000) / 10 : null
+      return r
+    }
+    for (const r of rows) {
+      r.group = EH_SUPPRESSED.includes(String(r.status).toLowerCase()) ? 'suppressed' : 'worked'
+      derive(r)
+    }
+
+    // Two rollups. Junk alone is about a third of the database and never gets emailed,
+    // so it drags every Hub-wide percentage down; "worked" is the honest denominator
+    // for how the email programme is doing, and "all" is there to reconcile to totals.
+    const KEYS = ['total', 'no_address', 'bad_address', 'spam_complaint', 'opted_out', 'unvalidated',
+      'reachable', 'never_emailed', 'emailed', 'emailed_never_opened', 'opened', 'clicked', 'emailed_30d', 'emailed_90d']
+    const roll = (name, list) => {
+      const o = { status: name, group: 'total' }
+      for (const k of KEYS) o[k] = list.reduce((a, r) => a + r[k], 0)
+      return derive(o)
+    }
+    res.json({
+      rows,
+      worked: roll('Worked statuses', rows.filter(r => r.group === 'worked')),
+      all: roll('Everyone', rows),
+      as_of: new Date().toISOString(),
+    })
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 export default router
