@@ -298,19 +298,12 @@ router.get('/', (req, res) => {
       t.contact_name = 'Group text'
     }
   }
-  // AI intent hint and conversation owner, both scoped to the threads actually on screen
-  // in ONE batched query each — the same pattern the prospecting lookup below already uses
-  // (Leon, 2026-12-01). The owners map used to be an unscoped scan that loaded all 43,612
-  // assigned leads to label at most a few hundred threads, and it ran on every list load:
-  // every 45 seconds while the tab is open, plus once per SSE 'changed' event.
-  const threadIds = [...new Set([...threads.values()].map(t => t.client_id).filter(Boolean))]
+  // lightweight AI intent hint per conversation (from the last analysis)
   const intents = {}
+  try { for (const r of db.all('SELECT client_id, intent FROM inbox_ai WHERE intent IS NOT NULL')) intents[r.client_id] = r.intent } catch {}
+  // conversation owner = the assigned agent on the client record
   const owners = {}
-  if (threadIds.length) {
-    const ph = threadIds.map(() => '?').join(',')
-    try { for (const r of db.all(`SELECT client_id, intent FROM inbox_ai WHERE intent IS NOT NULL AND client_id IN (${ph})`, threadIds)) intents[r.client_id] = r.intent } catch {}
-    try { for (const r of db.all(`SELECT id, agent_assigned FROM clients WHERE agent_assigned IS NOT NULL AND agent_assigned != '' AND id IN (${ph})`, threadIds)) owners[r.id] = r.agent_assigned } catch {}
-  }
+  try { for (const r of db.all("SELECT id, agent_assigned FROM clients WHERE agent_assigned IS NOT NULL AND agent_assigned != ''")) owners[r.id] = r.agent_assigned } catch {}
   let list = [...threads.values()].map(t => ({ ...t, channels: [...t.channels], ai_intent: t.client_id ? (intents[t.client_id] || null) : null, assigned_to: t.client_id ? (owners[t.client_id] || null) : null }))
   // assignment filter: a specific agent name, or 'unassigned'
   const assigned = (req.query.assigned || '').trim()
@@ -499,26 +492,14 @@ router.post('/comm/:id/transcribe', async (req, res) => {
 
 router.get('/thread/:clientId', (req, res) => {
   const cid = Number(req.params.clientId)
-  // NEWEST 500, not the oldest 500 (Leon, 2026-12-01). This was `ORDER BY occurred_at ASC
-  // LIMIT 500`, which for any lead with a longer history returned the START of it and cut
-  // off everything recent. Verified on client 11: the thread ended 2026-09-04 while their
-  // actual latest message, the one the inbox list was showing, was from that same day in
-  // December. Three months of conversation were simply absent from the screen.
-  // Sort DESC to take the recent end, then flip back to chronological, which is the order
-  // all three callers expect (Inbox renders it as-is; the profile and the Clients drawer
-  // reverse it themselves).
-  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at DESC LIMIT 500', [cid]).reverse()
+  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC LIMIT 500', [cid])
   // Group texts are stored ONCE with client_id NULL + a conversation_sid (they belong to
   // no single profile). Surface every group conversation this lead is part of on their
   // profile: match by the group's participant list (group_meta) or by phone on any row.
   try {
     const client = db.get('SELECT phone FROM clients WHERE id = ?', [cid])
     const k = client && client.phone ? phoneKey(client.phone) : null
-    // The detection pass needs six columns to decide whether this lead is in a group, so
-    // it asks for six — not SELECT *, which dragged every one of those messages' full
-    // bodies out of the database on every single conversation open, for every lead,
-    // including the overwhelming majority who are in no group text at all (Leon, 2026-12-01).
-    const groupRows = db.all('SELECT id, conversation_sid, client_id, from_addr, to_addr, group_meta FROM communications WHERE conversation_sid IS NOT NULL ORDER BY occurred_at ASC LIMIT 1000')
+    const groupRows = db.all('SELECT * FROM communications WHERE conversation_sid IS NOT NULL ORDER BY occurred_at ASC LIMIT 1000')
     const mySids = new Set()
     for (const g of groupRows) {
       if (g.client_id === cid) { mySids.add(g.conversation_sid); continue }
@@ -530,12 +511,8 @@ router.get('/thread/:clientId', (req, res) => {
       } catch {}
     }
     if (mySids.size) {
-      // Now, and only now, read the full rows — for this lead's own conversations only.
       const seen = new Set(rows.map(r => r.id))
-      const ph = [...mySids].map(() => '?').join(',')
-      for (const g of db.all(`SELECT * FROM communications WHERE conversation_sid IN (${ph}) ORDER BY occurred_at ASC LIMIT 1000`, [...mySids])) {
-        if (!seen.has(g.id)) { rows.push(g); seen.add(g.id) }
-      }
+      for (const g of groupRows) if (mySids.has(g.conversation_sid) && !seen.has(g.id)) { rows.push(g); seen.add(g.id) }
       rows.sort((a, b) => String(a.occurred_at || '').localeCompare(String(b.occurred_at || '')))
     }
   } catch (e) { console.error('[thread] group-merge:', e.message) }
