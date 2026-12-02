@@ -55,14 +55,12 @@ export default function Reporting() {
         <button className={`listing-tab ${tab === 'calls' ? 'active' : ''}`} onClick={() => setTab('calls')}>☎ Calls</button>
         <button className={`listing-tab ${tab === 'ai' ? 'active' : ''}`} onClick={() => setTab('ai')}>🤖 AI Follow-Up</button>
         <button className={`listing-tab ${tab === 'attribution' ? 'active' : ''}`} onClick={() => setTab('attribution')}>📊 Attribution</button>
-        <button className={`listing-tab ${tab === 'listhealth' ? 'active' : ''}`} onClick={() => setTab('listhealth')}>🧹 List Health</button>
       </div>
 
       {tab === 'texting' && <CommsReport mode="texting" />}
       {tab === 'calls' && <CommsReport mode="calls" />}
       {tab === 'ai' && <AiReport />}
       {tab === 'attribution' && <AttributionReport />}
-      {tab === 'listhealth' && <ListHealth />}
 
       {tab === 'email' && !sendgrid && (
         <div className="sierra-banner warning" style={{ marginBottom: 12 }}>SendGrid API key not set on the server — sent counts show, but opens/clicks won't populate until it's configured.</div>
@@ -311,94 +309,6 @@ function AiReport() {
         )}
       </div>
     </div>
-  )
-}
-
-// Email health by lead status (Leon, 2026-12-02). Answers, at a glance and per status:
-// who can we actually email, who have we never emailed, who have we emailed that has
-// never once opened, and whose address is dead. Reads /api/reporting/email-health.
-const LH_LABEL = {
-  new: 'New', prime: 'Prime', active: 'Active', watch: 'Watch', qualify: 'Qualify',
-  pending: 'Pending', closed: 'Closed (past client)', not_in_market: 'Not in market',
-  none: 'None', junk: 'Junk', Junk: 'Junk (capitalised)', donotcontact: 'Do not contact',
-  archived: 'Archived',
-}
-function ListHealth() {
-  const [d, setD] = React.useState(undefined)
-  React.useEffect(() => {
-    authFetch('/api/reporting/email-health').then(r => r.json()).then(setD).catch(() => setD(null))
-  }, [])
-  if (d === undefined) return <div className="detail-section" style={{ padding: 16 }}>Loading…</div>
-  if (!d || d.error || !d.rows) return <div className="detail-section" style={{ padding: 16 }}>Could not load list health{d?.error ? ` — ${d.error}` : ''}.</div>
-
-  const worked = d.rows.filter(r => r.group === 'worked')
-  const suppressed = d.rows.filter(r => r.group === 'suppressed')
-  const n = v => (v || 0).toLocaleString()
-  const MUT = 'var(--text-muted)'
-  const cell = (v, color, sub) => (
-    <td style={{ ...td, color, textAlign: 'right' }}>
-      {n(v)}{sub != null && <span style={{ color: MUT, fontSize: 14 }}> {sub}</span>}
-    </td>
-  )
-  const row = (r, i, bold) => {
-    const link = LH_LABEL[r.status] !== undefined && r.group !== 'total'
-    return (
-      <tr key={r.status + i} style={bold ? { fontWeight: 600, background: 'var(--bg-subtle, rgba(127,127,127,.06))' } : undefined}>
-        <td style={{ ...td, fontWeight: bold ? 700 : 600 }}>
-          {link
-            ? <a href={`/clients?tab=${encodeURIComponent(r.status)}`} style={{ color: 'inherit', textDecoration: 'underline', textDecorationStyle: 'dotted', textUnderlineOffset: 3 }} title="Open this status in Clients">{LH_LABEL[r.status]}</a>
-            : (LH_LABEL[r.status] || r.status)}
-        </td>
-        {cell(r.total)}
-        {cell(r.reachable, undefined, r.total ? `(${pct(r.reachable, r.total)})` : null)}
-        {cell(r.never_emailed, r.never_emailed ? '#f59e0b' : MUT)}
-        {cell(r.emailed_never_opened, r.emailed_never_opened ? '#f59e0b' : MUT)}
-        {cell(r.opened, r.opened ? '#10b981' : MUT, r.open_pct != null ? `(${r.open_pct}%)` : null)}
-        {cell(r.clicked, r.clicked ? '#8b5cf6' : MUT, r.click_pct != null ? `(${r.click_pct}%)` : null)}
-        {cell(r.bad_address, r.bad_address ? '#ef4444' : MUT, r.total ? `(${pct(r.bad_address, r.total)})` : null)}
-        {cell(r.opted_out, r.opted_out ? '#ef4444' : MUT)}
-        {cell(r.spam_complaint, r.spam_complaint ? '#ef4444' : MUT)}
-        {cell(r.no_address, r.no_address ? '#ef4444' : MUT)}
-        {cell(r.unvalidated, MUT)}
-        {cell(r.emailed_30d, undefined, r.reach_pct != null ? `(${r.reach_pct}%)` : null)}
-      </tr>
-    )
-  }
-  const HEAD = [
-    ['Status', 'left'], ['Total', 'right'], ['Can email', 'right'], ['Never emailed', 'right'],
-    ['Emailed, never opened', 'right'], ['Has opened', 'right'], ['Has clicked', 'right'],
-    ['Bad address', 'right'], ['Opted out', 'right'], ['Spam', 'right'], ['No address', 'right'],
-    ['Not validated', 'right'], ['Emailed in 30d', 'right'],
-  ]
-  return (
-    <>
-      <div className="detail-section" style={{ padding: 16, marginBottom: 12, fontSize: 15, color: MUT, lineHeight: 1.55 }}>
-        <strong style={{ color: 'var(--text)' }}>Can email</strong> means there is an address on file that has not
-        bounced, not reported us as spam and not opted out. It is about deliverability only, not about whether we
-        should be emailing them, which is why junk, do-not-contact and archived are listed separately and left out of
-        the Worked subtotal. <strong style={{ color: 'var(--text)' }}>Has opened</strong> and{' '}
-        <strong style={{ color: 'var(--text)' }}>Has clicked</strong> count people who have ever done so, not a
-        per-send rate; per-send open rates live on the campaign tab. Counts exclude merged duplicates, so they match a
-        Clients filter rather than the status tabs, which read about 2,300 higher.
-      </div>
-      <div className="detail-section" style={{ padding: 0, overflowX: 'auto' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 15.5 }}>
-          <thead><tr>{HEAD.map(([h, a]) => <th key={h} style={{ ...th, textAlign: a }}>{h}</th>)}</tr></thead>
-          <tbody>
-            {worked.map((r, i) => row(r, i))}
-            {row(d.worked, 'w', true)}
-            {suppressed.length > 0 && (
-              <tr><td colSpan={HEAD.length} style={{ ...td, color: MUT, fontSize: 14.5, textTransform: 'uppercase', letterSpacing: '.03em' }}>
-                Not emailed by design
-              </td></tr>
-            )}
-            {suppressed.map((r, i) => row(r, i))}
-            {row(d.all, 'a', true)}
-          </tbody>
-        </table>
-      </div>
-      {d.as_of && <div style={{ fontSize: 14.5, color: MUT, marginTop: 8 }}>As of {new Date(d.as_of).toLocaleString()}</div>}
-    </>
   )
 }
 
