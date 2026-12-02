@@ -2112,35 +2112,6 @@ export async function initDb() {
   ]) { try { db.run(`ALTER TABLE clients ADD COLUMN ${name} ${type}`) } catch {} }
   try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_email_opened ON clients(last_email_opened_at)') } catch {}
 
-  // CLIENTS-TAB SORT INDEXES (Leon, 2026-12-01)
-  // The Clients list sorts 46k+ leads on every page load, tab switch and "Load more".
-  // With no index on the sort column SQLite's plan was:
-  //     SCAN clients
-  //     USE TEMP B-TREE FOR ORDER BY          <- reads every row, builds a throwaway sort
-  // With one it becomes a single ordered walk that stops at the page size:
-  //     SCAN clients USING INDEX idx_clients_fub_activity
-  // Measured on a local copy matched to production row counts (48,366 clients /
-  // 150,138 communications): page 1 29.3ms -> 0.9ms, offset 5000 147.2ms -> 2.9ms.
-  // Costs ~3.5 MB. These are additive and safe to DROP INDEX if ever unwanted.
-  //
-  // NOTE for anyone tempted to add more: an index does NOT help the COUNT(*) this route
-  // also runs (that stays `SCAN clients` regardless), and a composite index on
-  // communications(client_id, channel, direction, occurred_at) was measured and did
-  // NOTHING here (0.9ms -> 0.8ms) because idx_comm_client already covers it and leads
-  // average only 7 messages. Don't add it.
-  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_fub_activity ON clients(last_fub_activity_at DESC)') } catch {}
-  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_sierra_upd ON clients(sierra_update_date DESC)') } catch {}
-  // Composite, NOT a plain index on status. A status tab both filters and sorts, and a
-  // status-only index left the sort behind:
-  //     SEARCH clients USING INDEX idx_clients_status | USE TEMP B-TREE FOR ORDER BY   17.0ms
-  //     SEARCH clients USING INDEX idx_clients_status_visit                             0.4ms
-  // It also serves plain `WHERE status = ?` from its leading column, so a separate
-  // status index would be redundant. Matters most on the biggest tab: 'new' is ~30k leads.
-  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_status_visit ON clients(status, last_fub_activity_at DESC)') } catch {}
-  // Do NOT add `, id DESC` as a sort tiebreaker: it reintroduces
-  // "USE TEMP B-TREE FOR LAST TERM OF ORDER BY". Paging was verified stable without one
-  // (all 48,306 leads paged in 100s: zero duplicates, zero skipped).
-
   // =============================================
   // TEMPLATES (email, text, scripts)
   // =============================================

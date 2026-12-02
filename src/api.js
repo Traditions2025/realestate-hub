@@ -74,13 +74,9 @@ export const api = {
     if (res.status === 401) { if (token) { localStorage.removeItem('mst_token'); window.location.reload() } throw new Error('Unauthorized') }
     if (!res.ok) throw new Error(`API error: ${res.status}`)
     const data = await res.json()
-    // X-Total-Count is sent on the FIRST page only (the server skips a full-table
-    // COUNT(*) on "Load more"). null means "unchanged, keep what you have" and must not
-    // collapse to 0, or "Load More (N remaining)" and Select All Matched would break.
-    const totalHeader = res.headers.get('X-Total-Count')
     return {
       rows: data,
-      total: totalHeader === null ? null : Number(totalHeader),
+      total: Number(res.headers.get('X-Total-Count') || 0),
       limit: Number(res.headers.get('X-Page-Limit') || 100),
       offset: Number(res.headers.get('X-Page-Offset') || 0),
     }
