@@ -30,7 +30,7 @@ import Database from 'better-sqlite3'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
 
-const DB_DIR = process.env.DB_DIR || join(__dirname, '..')
+import { DB_DIR } from './db-dir.js'   // single source of truth; see db-dir.js
 const DB_PATH = join(DB_DIR, 'realestate-hub.db')
 const BACKUP_DIR = join(DB_DIR, 'backups')
 

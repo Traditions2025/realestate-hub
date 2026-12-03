@@ -2,11 +2,12 @@ import Database from 'better-sqlite3'
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, renameSync, readdirSync, copyFileSync, openSync, fsyncSync, closeSync, unlinkSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
+import { DB_DIR, UNDER_TEST } from './db-dir.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
-// Use persistent disk path on Render if mounted, otherwise local
-const DB_DIR = process.env.DB_DIR || join(__dirname, '..')
+// DB_DIR: persistent disk on Render, repo root locally, a private temp dir under
+// `node --test`. Resolved once in db-dir.js so every module agrees.
 const DB_PATH = join(DB_DIR, 'realestate-hub.db')
 
 let db            // sql.js-compatible shim over a live better-sqlite3 connection
@@ -94,7 +95,9 @@ export async function initDb() {
   const wantBoth = () => existsSync(DB_PATH) && existsSync(backupDir)
   const wantEither = () => existsSync(DB_PATH) || existsSync(backupDir)
   // First wait for ANY signal that the disk mounted at all
-  while (!wantEither() && attempts < 60) {
+  // Skipped under the test runner: there is no async disk mount, and a fresh
+  // temp dir would otherwise wait the full 40s in every test file.
+  while (!UNDER_TEST && !wantEither() && attempts < 60) {
     console.log(`[db] waiting for /data to mount... (${attempts+1}/60)`)
     await new Promise(r => setTimeout(r, 500))
     attempts++
@@ -102,7 +105,7 @@ export async function initDb() {
   // Then wait briefly for the OTHER path so we don't make a decision
   // based on a half-mounted disk
   const settleStart = attempts
-  while (!wantBoth() && attempts < settleStart + 20) {
+  while (!UNDER_TEST && !wantBoth() && attempts < settleStart + 20) {
     await new Promise(r => setTimeout(r, 500))
     attempts++
   }
