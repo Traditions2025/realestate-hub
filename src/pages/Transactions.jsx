@@ -257,10 +257,17 @@ export default function Transactions() {
   // What is typed in the search box; `search` (which loads) trails it by 300 ms, so typing
   // "woodland" is one pair of requests, not eight.
   const [searchInput, setSearchInput] = useState('')
-  useEffect(() => { setSearchInput(search) }, [search])
+  // The value the debounce itself last sent. Only a `search` change made elsewhere is copied
+  // back into the box; copying the debounce's own value back could overwrite a keystroke typed
+  // while the list re-rendered (review finding, 2026-12-03).
+  const debouncedSearch = useRef(null)
+  useEffect(() => {
+    if (search !== debouncedSearch.current) setSearchInput(search)
+    debouncedSearch.current = null
+  }, [search])
   useEffect(() => {
     if (searchInput === search) return
-    const t = setTimeout(() => setSearch(searchInput), 300)
+    const t = setTimeout(() => { debouncedSearch.current = searchInput; setSearch(searchInput) }, 300)
     return () => clearTimeout(t)
   }, [searchInput]) // eslint-disable-line react-hooks/exhaustive-deps
   const [modalOpen, setModalOpen] = useState(false)

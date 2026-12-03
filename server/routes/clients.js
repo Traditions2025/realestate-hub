@@ -197,7 +197,8 @@ router.post('/:id/remove-fsbo', (req, res) => {
 // By default returns ALL matching IDs regardless of email/opt-out status.
 // Pass ?email_ready=1 to only return clients with valid email + not opted out (for bulk email button).
 router.get('/ids', (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 10000, 50000)
+  const lim = Math.floor(Number(req.query.limit))
+  const limit = lim > 0 ? Math.min(lim, 50000) : 10000   // non-positive or junk = the default
   const filterInput = { ...req.query }
   if (req.query.email_ready === '1' || req.query.email_ready === 'true') {
     filterInput.has_email = '1'
@@ -1092,7 +1093,8 @@ function listRowsFor(ids) {
 }
 
 router.get('/', (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 100, 5000)
+  const lim = Math.floor(Number(req.query.limit))
+  const limit = lim > 0 ? Math.min(lim, 5000) : 100   // non-positive or junk = the default (pass 2 binds one variable per id)
   const offset = Number(req.query.offset) || 0
   const { where, params } = buildClientFilter(req.query)
 

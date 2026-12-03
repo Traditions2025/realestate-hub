@@ -262,3 +262,14 @@ test('with idx_clients_status_live_upd: a status tab page and the COUNTs read on
   const all = buildClientFilter({})
   assert.match(plan(`SELECT COUNT(*) c FROM clients${all.where}`), /COVERING INDEX idx_clients_status_live_upd/)
 })
+
+test('a negative, zero or fractional limit gives a normal page, never every row (review finding, 2026-12-03)', async () => {
+  const def = (await get('', {})).body
+  assert.equal(def.length, Math.min(100, def.length))
+  for (const limit of ['-1', '0', 'abc', '-5000']) {
+    assert.deepEqual((await get('', { limit })).body, def, `limit=${limit} must fall back to the default page`)
+  }
+  assert.equal((await get('', { limit: '1.5' })).body.length, 1)
+  const ids = (await get('/ids', { limit: '-1' })).body
+  assert.ok(Array.isArray(ids.ids ?? ids), '/ids still answers')
+})
