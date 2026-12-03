@@ -41,6 +41,8 @@ const add = (title, start) => db.run(
   'INSERT INTO calendar_events (title, event_type, event_date, start_time, location) VALUES (?,?,?,?,?)',
   [title, 'Showing', today, start, 'Test Account address']).lastInsertRowid
 
+// Runs first, on a schema where scheduling.js has NOT yet added appt_status, so a cancelled
+// filter that assumed the column would bring the always-empty failure straight back.
 test('today\'s calendar events are returned, timed ones first, the untimed one last', async () => {
   add('Test Account showing 2pm', '14:00')
   add('Test Account all-day', null)
@@ -60,4 +62,21 @@ test('today\'s calendar events are returned, timed ones first, the untimed one l
   assert.deepEqual(sched, ['Test Account showing 9am', 'Test Account showing 2pm', 'Test Account all-day'],
     'Today\'s Schedule lists them too')
   assert.ok(!logged.some(l => /no such column/i.test(l)), `no SQL error was swallowed: ${logged.filter(l => /no such column/i.test(l)).join(' | ')}`)
+})
+
+test('a cancelled appointment is not counted or listed (review finding F6)', async () => {
+  // appt_status is added to calendar_events by scheduling.js initScheduling(), as in production.
+  const { initScheduling } = await import('../server/scheduling.js')
+  initScheduling()
+  const id = add('Test Account cancelled 11am', '11:00')
+  db.run("UPDATE calendar_events SET appt_status = 'cancelled' WHERE id = ?", [id])
+  const kept = add('Test Account confirmed 4pm', '16:00')
+  db.run("UPDATE calendar_events SET appt_status = 'confirmed' WHERE id = ?", [kept])
+
+  const d = await (await fetch(base + '/')).json()
+  const titles = d.todays_events.map(e => e.title)
+  assert.ok(!titles.includes('Test Account cancelled 11am'), 'cancelled event is not in todays_events')
+  assert.ok(titles.includes('Test Account confirmed 4pm'), 'a confirmed appointment still shows')
+  assert.equal(d.cards.appointments_today, 4, 'three plain events + the confirmed one')
+  assert.ok(!d.schedule.some(s => s.title === 'Test Account cancelled 11am'), 'not on Today\'s Schedule either')
 })

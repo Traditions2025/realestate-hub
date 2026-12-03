@@ -168,3 +168,73 @@ test('a lead in a RECENT group text sees it on their thread, even with >1000 old
   assert.deepEqual(got.map(m => m.body), ['own text', 'recent group send', 'recent group reply'],
     'the lead\'s own message and their recent group conversation, in time order')
 })
+
+// ---- Review findings on 1bf5494 (2026-12-03) ----
+
+test('F1: a date-shaped but impossible occurred_at at the cut does not 500 any thread endpoint', async () => {
+  // '0000-00-00 00:00:00' / '2026-00-10 00:00:00' match ^\d{4}-\d{2}-\d{2} but Date.parse
+  // gives NaN, and building the window bound from it threw: profile history went blank.
+  for (const bad of ['0000-00-00 00:00:00', '2026-00-10 00:00:00']) {
+    const cid = newClient('BadDate')
+    const key = 'u_bad' + cid, sid = 'CHtestbaddate' + cid
+    const rows = []
+    for (let i = 0; i < 499; i++) {
+      const at = new Date(END - i * HOUR).toISOString()
+      rows.push({ client_id: cid, body: 'c' + i, occurred_at: at },
+        { client_id: null, thread_key: key, body: 'u' + i, occurred_at: at },
+        { client_id: null, conversation_sid: sid, thread_key: 'grp_' + sid, body: 'g' + i, occurred_at: at })
+    }
+    for (let i = 0; i < 2; i++) rows.push({ client_id: cid, body: 'cbad', occurred_at: bad },
+      { client_id: null, thread_key: key, body: 'ubad', occurred_at: bad },
+      { client_id: null, conversation_sid: sid, thread_key: 'grp_' + sid, body: 'gbad', occurred_at: bad })
+    insertComms(rows)
+    for (const [path, first] of [[`/thread/${cid}`, 'c0'], [`/unknown-thread?key=${key}`, 'u0'], [`/group-thread?sid=${sid}`, 'g0']]) {
+      const r = await fetch(base + path)
+      assert.equal(r.status, 200, `${bad} ${path}: ${r.status} ${r.status !== 200 ? (await r.text()).slice(0, 120) : ''}`)
+      const got = await r.json()
+      assert.equal(got.length, LIMIT, `${bad} ${path}`)
+      assert.equal(got[got.length - 1].body, first, `${bad} ${path}: newest valid message last`)
+    }
+  }
+})
+
+test('F4: 600 messages with one identical timestamp keep the newest-inserted 500', async () => {
+  const cid = newClient('Ties')
+  const at = '2026-11-30T12:00:00.000Z'
+  insertComms(Array.from({ length: 600 }, (_, i) => ({ client_id: cid, body: 'T' + i, occurred_at: at })))
+  const got = await getJson(`/thread/${cid}`)
+  const n = got.map(m => Number(m.body.slice(1)))
+  assert.equal(got.length, LIMIT)
+  assert.equal(Math.min(...n), 100, 'T0..T99 are the ones cut')
+  assert.equal(n[n.length - 1], 599, 'the last-inserted row is present and last')
+  assert.deepEqual(n, [...n].sort((a, b) => a - b), 'ties stay in insertion order')
+})
+
+test('F2: opening a thread reads a bounded number of rows, however much group history exists', async () => {
+  // Detection used to read every group row in the table on every thread open (2 ms per
+  // 1,000 rows, blocking). By now this database holds 2,300+ group rows from earlier tests.
+  const phone = '+13195550199'
+  const cid = newClient('Bounded', phone)
+  // member by phone only, written differently in the group's participant list
+  const sidA = 'CHtestboundedphone00000000000001'
+  insertComms([
+    { client_id: null, conversation_sid: sidA, thread_key: 'grp_' + sidA, direction: 'outgoing', body: 'phone-group send',
+      group_meta: JSON.stringify({ participants: [{ phone: '(319) 555-0199' }, { phone: '+13195550100' }] }), occurred_at: '2026-11-29T10:00:00.000Z' },
+    { client_id: null, conversation_sid: sidA, thread_key: 'grp_' + sidA, from_addr: '+13195550100', body: 'phone-group reply', occurred_at: '2026-11-29T11:00:00.000Z' },
+  ])
+  // member because one of the group's inbound rows was matched to this lead (no metadata)
+  const sidB = 'CHtestboundedclient0000000000001'
+  insertComms([
+    { client_id: cid, conversation_sid: sidB, thread_key: 'grp_' + sidB, from_addr: phone, body: 'matched group reply', occurred_at: '2026-11-29T12:00:00.000Z' },
+    { client_id: null, conversation_sid: sidB, thread_key: 'grp_' + sidB, from_addr: '+13195550101', body: 'other member reply', occurred_at: '2026-11-29T13:00:00.000Z' },
+  ])
+  const groupRows = db.get("SELECT COUNT(*) n FROM communications WHERE conversation_sid > ''").n
+  assert.ok(groupRows > 2000, `fixture has ${groupRows} group rows`)
+  let read = 0
+  const orig = db.all
+  db.all = (sql, p = []) => { const r = orig(sql, p); if (/FROM communications/.test(sql)) read += r.length; return r }
+  let got
+  try { got = await getJson(`/thread/${cid}`) } finally { db.all = orig }
+  assert.deepEqual(got.map(m => m.body), ['phone-group send', 'phone-group reply', 'matched group reply', 'other member reply'])
+  assert.ok(read < 40, `read ${read} communications rows to open a 4-message thread (group rows in table: ${groupRows})`)
+})

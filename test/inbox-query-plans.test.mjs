@@ -66,6 +66,15 @@ test('no inbox query full-scans communications', async () => {
   assert.deepEqual(scans, [])
 })
 
+test('group detection on a thread open reads one index entry per group, not every group message', () => {
+  const det = [...seen.keys()].filter(s => /group_meta IS NOT NULL/.test(s) && /conversation_sid > ''/.test(s) && !/LIMIT/.test(s))
+  assert.ok(det.length >= 1, 'the thread route sent the participant-list query')
+  for (const sql of det) assert.match(plan(sql, seen.get(sql)).join(' | '), /COVERING INDEX idx_comm_group_meta/)
+  const own = [...seen.keys()].find(s => /DISTINCT conversation_sid/.test(s) && /client_id = \?/.test(s))
+  assert.ok(own, 'the own-rows membership query was sent')
+  assert.match(plan(own, seen.get(own)).join(' | '), /idx_comm_client \(client_id=\?\)/)
+})
+
 test('the unread counts use the covering (direction, status) index', () => {
   const unread = "SELECT COUNT(*) c FROM communications WHERE direction='incoming' AND status='unread'"
   assert.match(plan(unread, []).join(' | '), /COVERING INDEX idx_comm_dir_status/)

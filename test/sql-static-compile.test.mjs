@@ -44,22 +44,31 @@ const Database = require('better-sqlite3')
 await initDb()
 const conn = new Database(join(DB_DIR, 'realestate-hub.db'))
 
-// Broken statements in files outside stream 5's ownership. Key: 'file:line'. Value: the
-// SQLite error, so a change in the failure is noticed too.
+// Broken statements in files outside stream 5's ownership, identified by FILE + the
+// statement's own text (whitespace-normalised), never by line number, so edits elsewhere
+// in those files cannot turn a todo into a failure. Changing the statement itself makes it
+// a new entry: fixed, it passes; still broken, it fails and has to be looked at again.
 // Each one is wrapped in try/catch (or safe()) at its call site, so today it fails silently.
-const KNOWN_BROKEN = {
+const KNOWN_BROKEN = [
   // transactions has property_status, not status: the ACTIVE_TRANSACTION exclusion never fires.
-  'server/ai-enrollment.js:211': 'no such column: status',
-  'server/fsbo-followup.js:299': 'no such column: status',
+  ['server/ai-enrollment.js', "SELECT id FROM transactions WHERE client_id=? AND COALESCE(status,'') NOT IN ('closed','cancelled','canceled','terminated','archived') LIMIT 1", 'no such column: status'],
+  ['server/fsbo-followup.js', "SELECT id FROM transactions WHERE client_id=? AND COALESCE(status,'') NOT IN ('closed','cancelled','canceled','terminated','archived') LIMIT 1", 'no such column: status'],
   // team_agents has no email column: team addresses are never added to the internal set.
-  'server/followup-coverage.js:74': 'no such column: email',
+  ['server/followup-coverage.js', "SELECT email FROM team_agents WHERE email IS NOT NULL AND email != ''", 'no such column: email'],
   // tasks has no notes column (it has description / notes_log): the task is never created.
-  'server/fsbo-offmarket.js:715': 'table tasks has no column named notes',
+  ['server/fsbo-offmarket.js', 'INSERT INTO tasks (title, notes, status, priority, client_id, due_date, created_at) VALUES (?,?,?,?,?,?,?)', 'table tasks has no column named notes'],
   // drip_enrollments has entered_at, not enrolled_at: the hand-off enrolment never happens.
-  'server/home-value-sms.js:583': 'table drip_enrollments has no column named enrolled_at',
+  ['server/home-value-sms.js', 'INSERT INTO drip_enrollments (client_id, drip_id, status, current_step, source, enrolled_at, updated_at) VALUES (?,?,?,?,?,?,?)', 'table drip_enrollments has no column named enrolled_at'],
   // ai_scheduled_actions has execute_at, not scheduled_for: the debug view's list is always [].
-  'server/index.js:1839': 'no such column: scheduled_for',
-}
+  ['server/index.js', 'SELECT id, action_type, state, scheduled_for, created_at, reason, error FROM ai_scheduled_actions WHERE client_id=? ORDER BY id', 'no such column: scheduled_for'],
+]
+const norm = (sql) => sql.replace(/\s+/g, ' ').trim()
+const brokenKey = (file, sql) => `${file} :: ${norm(sql)}`
+const KNOWN = new Map(KNOWN_BROKEN.map(([file, sql, err]) => [brokenKey(file, sql), err]))
+// The extractor found 2,302 statements on 2026-12-03. A floor close to that catches a silent
+// drop in coverage (a parser change, a renamed method) while leaving room for other streams
+// to delete a few statements. Raise it when the count grows.
+const MIN_STATEMENTS = 2250
 
 const SQL_START = /^\s*(?:--[^\n]*\n\s*)*(SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|WITH|REPLACE|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|ANALYZE|VACUUM|REINDEX|ATTACH|DETACH|EXPLAIN)\b/i
 const METHODS = new Set(['all', 'get', 'run', 'prepare', 'exec'])
@@ -181,7 +190,7 @@ const broken = results.filter(r => r.err)
 
 test(`coverage: ${statements.length} static statements checked, ${skipped.length} interpolated ones skipped`, () => {
   console.log(`[sql-static-compile] checked ${statements.length} statements; skipped ${skipped.length} with runtime \${...} and ${deadBlocks} if (false) block(s); ${broken.length} do not compile`)
-  assert.ok(statements.length > 1500, 'the extractor still finds the codebase\'s SQL')
+  assert.ok(statements.length >= MIN_STATEMENTS, `the extractor found ${statements.length} statements, below the floor of ${MIN_STATEMENTS}`)
 })
 
 test('the dashboard "99:99" double-quote bug is the kind of thing this catches', () => {
@@ -190,13 +199,13 @@ test('the dashboard "99:99" double-quote bug is the kind of thing this catches',
 })
 
 test('every static SQL statement in server/ compiles (except the listed known-broken)', () => {
-  const unexpected = broken.filter(r => !(r.at in KNOWN_BROKEN))
-  assert.deepEqual(unexpected.map(r => `${r.at}  ${r.err}  ::  ${r.sql.replace(/\s+/g, ' ').trim().slice(0, 160)}`), [])
+  const unexpected = broken.filter(r => !KNOWN.has(brokenKey(r.at.replace(/:\d+$/, ''), r.sql)))
+  assert.deepEqual(unexpected.map(r => `${r.at}  ${r.err}  ::  ${norm(r.sql).slice(0, 160)}`), [])
 })
 
-for (const [at, err] of Object.entries(KNOWN_BROKEN)) {
-  const r = broken.find(b => b.at === at)
-  test(`KNOWN BROKEN (owned by another stream) ${at}: ${err}`, { todo: r ? `still broken: ${r.err}` : false }, () => {
-    assert.ok(!r, `${at} still fails to compile: ${r && r.err}`)
+for (const [file, sql, err] of KNOWN_BROKEN) {
+  const r = broken.find(b => brokenKey(b.at.replace(/:\d+$/, ''), b.sql) === brokenKey(file, sql))
+  test(`KNOWN BROKEN (owned by another stream) ${r ? r.at : file}: ${err}`, { todo: r ? `still broken: ${r.err}` : false }, () => {
+    assert.ok(!r, `${file} still fails to compile: ${r && r.err}`)
   })
 }

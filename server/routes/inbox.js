@@ -81,13 +81,18 @@ const occMs = (v) => {
 const byOccurred = (a, b) => (occMs(a.occurred_at) - occMs(b.occurred_at)) || ((a.id || 0) - (b.id || 0))
 const THREAD_LIMIT = 500
 function newestThreadRows(where, params, limit = THREAD_LIMIT) {
-  const top = db.all(`SELECT * FROM communications WHERE ${where} ORDER BY occurred_at DESC LIMIT ?`, [...params, limit])
+  // `id DESC` breaks timestamp ties the same way byOccurred does (newest-inserted wins), and
+  // the window below is inclusive of the cut value, so equal timestamps are never split.
+  const top = db.all(`SELECT * FROM communications WHERE ${where} ORDER BY occurred_at DESC, id DESC LIMIT ?`, [...params, limit])
   if (top.length < limit) return top.sort(byOccurred)
   const edge = String(top[top.length - 1].occurred_at || '')
-  const more = /^\d{4}-\d{2}-\d{2}/.test(edge)
-    ? db.all(`SELECT * FROM communications WHERE ${where} AND occurred_at >= ? AND occurred_at < ?`,
-      [...params, new Date(Date.parse(edge.slice(0, 10) + 'T00:00:00Z') - 2 * 86400000).toISOString().slice(0, 10), edge])
-    : db.all(`SELECT * FROM communications WHERE ${where}`, params)   // cut row has no date: read it all
+  // A date-shaped but impossible value ('0000-00-00 ...', '2026-00-10 ...') parses to NaN:
+  // no window can be built from it, so read the whole thread rather than throw.
+  const edgeDay = /^\d{4}-\d{2}-\d{2}/.test(edge) ? Date.parse(edge.slice(0, 10) + 'T00:00:00Z') : NaN
+  const more = Number.isFinite(edgeDay)
+    ? db.all(`SELECT * FROM communications WHERE ${where} AND occurred_at >= ? AND occurred_at <= ?`,
+      [...params, new Date(edgeDay - 2 * 86400000).toISOString().slice(0, 10), edge])
+    : db.all(`SELECT * FROM communications WHERE ${where}`, params)   // no usable date at the cut: read it all
   const seen = new Set(top.map(r => r.id))
   return top.concat(more.filter(r => !seen.has(r.id))).sort(byOccurred).slice(-limit)
 }
@@ -539,20 +544,23 @@ router.get('/thread/:clientId', (req, res) => {
   try {
     const client = db.get('SELECT phone FROM clients WHERE id = ?', [cid])
     const k = client && client.phone ? phoneKey(client.phone) : null
-    // Detection reads every group row, but only the columns it needs. It was the OLDEST
-    // 1000 group rows (SELECT *), so once the team had sent more than that, a newer group
-    // never appeared on its members' profiles. `> ''` rather than IS NOT NULL: without
-    // sqlite_stat1 the planner full-scans the table for IS NOT NULL (measured 84 ms on a
-    // 165k-row copy) but range-scans idx_comm_conversation for this (4 ms).
-    const groupRows = db.all("SELECT conversation_sid, client_id, from_addr, to_addr, group_meta FROM communications WHERE conversation_sid > ''")
+    // Detection used to read the OLDEST 1000 group rows (SELECT *), so a newer group never
+    // appeared on its members' profiles; reading every group row instead cost ~2 ms per
+    // 1,000 rows on every thread open. It now reads two small sets, neither of which grows
+    // with group message history (2026-12-03):
+    //  1. groups where one of this lead's own rows sits (a group reply matched to them):
+    //     idx_comm_client, this lead's rows only;
+    //  2. each group's participant list, which only the send row carries (group_meta):
+    //     the partial index idx_comm_group_meta, one entry per group.
+    // `conversation_sid > ''`, not IS NOT NULL: without sqlite_stat1 the planner full-scans
+    // for IS NOT NULL.
     const mySids = new Set()
-    for (const g of groupRows) {
-      if (g.client_id === cid) { mySids.add(g.conversation_sid); continue }
-      if (!k) continue
-      if (phoneKey(g.from_addr) === k || phoneKey(g.to_addr) === k) { mySids.add(g.conversation_sid); continue }
+    for (const r of db.all("SELECT DISTINCT conversation_sid FROM communications WHERE client_id = ? AND conversation_sid > ''", [cid])) mySids.add(r.conversation_sid)
+    for (const g of db.all("SELECT DISTINCT conversation_sid, group_meta FROM communications WHERE group_meta IS NOT NULL AND conversation_sid > ''")) {
+      if (mySids.has(g.conversation_sid)) continue
       try {
-        const parts = (JSON.parse(g.group_meta || '{}').participants) || []
-        if (parts.some(p => phoneKey(p.phone) === k || Number(p.client_id) === cid)) mySids.add(g.conversation_sid)
+        const parts = (JSON.parse(g.group_meta).participants) || []
+        if (parts.some(p => (k && phoneKey(p.phone) === k) || Number(p.client_id) === cid)) mySids.add(g.conversation_sid)
       } catch {}
     }
     if (mySids.size) {
@@ -906,6 +914,15 @@ router.post('/incoming', (req, res) => {
   const from = b.from || b.from_addr || ''
   const to = b.to || b.to_addr || ''
   const externalId = b.external_id || `${channel}_${from}_${b.occurred_at || Date.now()}`
+  // Store occurred_at as ISO UTC like every other writer. A caller's string was stored
+  // verbatim, and one that does not start with a date sorts above every real message.
+  // A zone-less 'YYYY-MM-DD HH:MM:SS' is read as UTC (SQLite's own format), see occMs.
+  let occurredAt = nowIso()
+  if (b.occurred_at != null && b.occurred_at !== '') {
+    const ms = occMs(b.occurred_at)
+    if (!Number.isFinite(ms)) return res.status(400).json({ error: 'occurred_at is not a valid date' })
+    occurredAt = new Date(ms).toISOString()
+  }
 
   if (b.external_id) {
     const dup = db.get('SELECT id FROM communications WHERE external_id = ?', [externalId])
@@ -922,7 +939,7 @@ router.post('/incoming', (req, res) => {
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [channel, direction, client.id, `${client.first_name || ''} ${client.last_name || ''}`.trim(),
       from, to, b.subject || null, preview, b.body || null, externalId, `c${client.id}_${channel}`,
-      direction === 'outgoing' ? 'read' : 'unread', b.has_attachment ? 1 : 0, b.occurred_at || nowIso()])
+      direction === 'outgoing' ? 'read' : 'unread', b.has_attachment ? 1 : 0, occurredAt])
   res.status(201).json({ matched: true, id: r.lastInsertRowid, client_id: client.id })
 })
 
