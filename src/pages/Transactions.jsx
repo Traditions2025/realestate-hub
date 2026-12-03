@@ -254,6 +254,15 @@ export default function Transactions() {
   const [clients, setClients] = useState([])
   const [filter, setFilter] = useState({ type: '', property_status: '' })
   const [search, setSearch] = useState('')
+  // What is typed in the search box; `search` (which loads) trails it by 300 ms, so typing
+  // "woodland" is one pair of requests, not eight.
+  const [searchInput, setSearchInput] = useState('')
+  useEffect(() => { setSearchInput(search) }, [search])
+  useEffect(() => {
+    if (searchInput === search) return
+    const t = setTimeout(() => setSearch(searchInput), 300)
+    return () => clearTimeout(t)
+  }, [searchInput]) // eslint-disable-line react-hooks/exhaustive-deps
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState(null)
   // Pre-listing popup (replaces the old redirect to the Pre-Listing Pipeline page)
@@ -616,7 +625,8 @@ export default function Transactions() {
     authFetch('/api/pre-listings?' + plParams).then(r => r.json()).then(d => setPreListings(Array.isArray(d) ? d : [])).catch(() => {})
   }
 
-  useEffect(() => { load() }, [])
+  // (No mount-only load() here: the [filter, search] effect below also runs on mount, and
+  // having both sent the transactions + pre-listings requests twice on every open.)
 
   // Deep-link: /transactions?prelisting=<id> auto-opens that pre-listing popup
   // so a shared link drops the recipient straight onto the checklist.
@@ -840,7 +850,7 @@ export default function Transactions() {
       </div>
 
       <div className="toolbar">
-        <input type="text" placeholder="Search address, MLS, buyer, seller..." value={search} onChange={e => setSearch(e.target.value)} className="search-input" />
+        <input type="text" placeholder="Search address, MLS, buyer, seller..." value={searchInput} onChange={e => setSearchInput(e.target.value)} className="search-input" />
         <select value={filter.type} onChange={e => setFilter(p => ({ ...p, type: e.target.value }))}>
           <option value="">All Types</option>
           <option value="purchase">Purchase</option>

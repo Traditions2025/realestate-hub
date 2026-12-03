@@ -212,7 +212,7 @@ export default function Tasks() {
     api.getTasks(params).then(d => { setItems(d); setLoadError(false) }).catch(() => setLoadError(true))
   }
 
-  useEffect(() => { load() }, [])
+  // One effect: it also runs on mount. A second mount-only load() sent every open twice.
   useEffect(() => { load() }, [filter])
 
   const [noteText, setNoteText] = useState('')
