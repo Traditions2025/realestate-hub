@@ -192,3 +192,24 @@ test('offset catch-up after heavy arrivals: re-reading overlap pages is progress
   assert.equal(missing(f).length, 0)
   assert.equal(alert() ?? null, null, 'no false stall alert')
 })
+
+// ------------------------------------------------------------------ burst (second review, should-fix)
+// More than a page of new events arriving BETWEEN two page requests shifts an offset feed: the
+// second page then holds brand-new events above everything read so far. Treating them as part
+// of the done range would mark the unread events between as done and move the cursor past them.
+test('burst: >100 new events arriving mid-run never let the cursor skip them', { timeout: 300_000 }, async () => {
+  reset(); const f = feed('offset')
+  f.add(range(1001, 1300))
+  const inner = f.fetch
+  let calls = 0
+  f.fetch = async (input) => {
+    const r = await inner(input)
+    if (++calls === 1) f.add(range(5001, 5150))       // 150 new events land right after the first page
+    return r
+  }
+  await run(f)                                        // the invariant check inside run() is the test
+  globalThis.fetch = inner
+  const runs = await runUntil({ ...f, fetch: inner }, 5150, 4)
+  assert.ok(runs, `finished (cursor ${cursor()})`)
+  assert.equal(missing(f).length, 0)
+})

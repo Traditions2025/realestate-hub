@@ -776,6 +776,16 @@ export async function syncFubActivityIncremental() {
           if (thisLink === FUB_EVENTS_TOP || baseline) { complete = true; break }
           throw new Error('FUB /events returned an empty page for a next link; not treating it as the end of the feed')
         }
+        // BURST (second review, 2026-12-03). Below the top page every event must be older than
+        // what this run has already read. A page holding events NEWER than cur.high means more
+        // than a page of new events arrived between requests and shifted the feed: counting
+        // them into the done range would mark the unread events between as done and later move
+        // the cursor past them. Stop before writing this page; the checkpoint stays as of the
+        // previous page and the next run starts from the top again (re-reads are harmless).
+        if (thisLink !== FUB_EVENTS_TOP && cur) {
+          const newest = events.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0)
+          if (newest > cur.high) throw new Error(`FUB /events shifted under the scan (event ${newest} above ${cur.high} on a later page: new events arrived mid-run); stopping so nothing is skipped`)
+        }
         let crossed = false, jumpTo = null, back = null
         withTransaction(() => {
           const prunePending = new Set()
@@ -872,7 +882,8 @@ export async function syncFubActivityIncremental() {
       const stalled = (deeper || busy) ? 0 : (Number(getSetting('fub_activity_stalled_runs', 0)) || 0) + 1
       withTransaction(() => {
         setSetting('fub_activity_stalled_runs', String(stalled))
-        if (minRead != null) setSetting('fub_activity_reached', String(minRead))
+        // Keep the deepest point ever reached: a shallower run must not make the next one look deeper.
+        if (minRead != null) setSetting('fub_activity_reached', String(reachedBefore ? Math.min(reachedBefore, minRead) : minRead))
       })
       if (stalled >= FUB_ACTIVITY_STALL_LIMIT) {
         recordFailure('sync', { ref: 'fub_activity', summary: `FUB activity sync has not got closer to its cursor for ${stalled} runs in a row`,
