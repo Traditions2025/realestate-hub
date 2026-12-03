@@ -168,45 +168,11 @@ function fsboDomLive(listDate, stored) {
   return (stored != null && stored !== '') ? String(stored) : null
 }
 
-// Smart lists = server-computed segments (see GET /api/clients/smart-lists + ?smart= on the
-// list route). Each key maps to custom SQL on the backend.
-const SMART_LISTS = [
-  { key: 'home_value_requested', label: 'Home Value · Requested', desc: 'Everyone who has asked what their home is worth online — excludes Dead and Do Not Contact. A repeat requester appears once' },
-  { key: 'past_client_blast_ready', label: 'Past Client Blast · Ready', desc: 'Past clients verified ready for the Oct 2026 weekly blast — excludes real email opt-outs, bad addresses and spam reports' },
-  { key: 'marion_condo_viewers', label: 'Marion Condo · Viewers', desc: 'Viewed a Marion condo $150k-$300k, ever — confirmed against the MLS condo export' },
-  { key: 'marion_condo_owners', label: 'Marion Condo · Owners', desc: 'Lives at an address that is a Marion condo in the MLS export — potential sellers' },
-  { key: 'returned_past_client', label: 'Past Client Returned (180d+)', desc: 'Past clients who came back to the website after 180+ days away' },
-  { key: 'past_client_no_email', label: 'Past Client · No Email 90d', desc: "Past clients we haven't emailed in the last 90 days" },
-  { key: 'most_active', label: 'Most Active (20+ / 30d)', desc: 'Leads who viewed 20+ listings in the last 30 days' },
-  { key: 'viewed_24h', label: 'Viewed within 24 hours', desc: 'Leads who viewed the website in the last 24 hours' },
-  { key: 'responded_email', label: 'Responded to Email', desc: 'Leads who have replied to one of our emails (excludes Junk / DNC)' },
-  { key: 'responded_text', label: 'Responded to Text', desc: 'Leads who have replied to one of our texts (excludes Junk / DNC)' },
-  { key: 'fsbo_dom14_untexted', label: 'FSBO 14+ DOM · Not Texted', desc: 'FSBOs with 14+ days on market we have never texted' },
-  { key: 'cx_no_response', label: 'Cancelled/Expired · No Response', desc: 'Cancelled/Expired with no text back from them (excludes Junk / DNC)' },
-  { key: 'fsbo_dom14_no_text_2w', label: 'FSBO 14+ DOM · No Text 2wk', desc: 'FSBOs with 14+ days on market we have not texted in the last 2 weeks' },
-  { key: 'fsbo_reaching_dom14', label: 'FSBO · Reaching 14 Days', desc: 'Available FSBOs at DOM 10-13 — the auto-campaign starts at DOM 14' },
-  { key: 'fsbo_campaign_active', label: 'FSBO · Campaign Active', desc: 'FSBOs enrolled in the automatic text campaign with a future send' },
-  { key: 'fsbo_campaign_responded', label: 'FSBO · Response Received', desc: 'FSBO campaign leads who replied — humans own these conversations' },
-  { key: 'email_engaged_7d', label: 'Opened Email (7d)', desc: 'Opened one of our emails in the last 7 days (tracked opens; excludes Junk/DNC/Closed/Pending)' },
-  { key: 'email_clicked_no_reply', label: 'Clicked · No Reply', desc: 'Clicked an email link in the last 7 days with no message from them since' },
-  { key: 'ai_enroll_candidates', label: '🤖 AI Enroll Candidates', desc: 'New-status leads that look auto-enrollable for AI texting (the evaluator makes the final call)' },
-  { key: 'ai_enrolled_today', label: '🤖 AI Enrolled Today', desc: 'Leads the auto-enrollment engine enrolled today (fresh + reactivation lanes)' },
-  // Follow-Up Coverage lists — leads at risk of falling through the cracks
-  { key: 'falling_through_cracks', label: '🕳 Falling Through Cracks', desc: 'Connected+ leads with NO future task, AI action, nurture, transaction or snooze' },
-  { key: 'active_no_next_action', label: 'Active · No Next Action', desc: 'Prime/Active status leads with no future coverage of any kind' },
-  { key: 'connected_sellers_going_cold', label: 'Sellers Going Cold', desc: 'Connected sellers past their maximum silence window' },
-  { key: 'connected_buyers_going_cold', label: 'Buyers Going Cold', desc: 'Connected buyers past their maximum silence window' },
-  { key: 'high_intent_no_human', label: '🔥 High Intent · No Human Touch', desc: 'High AI intent with no recent human contact' },
-  { key: 'followup_overdue', label: 'Follow-Up Overdue', desc: 'Past the follow-up standard (overdue task or silence limit exceeded)' },
-  { key: 'snooze_waking', label: '⏰ Snoozes Waking (7d)', desc: 'Snoozed leads whose wake-up date is due or within 7 days' },
-  { key: 'past_clients_due', label: 'Past Clients Due', desc: 'Past clients past the 90-day touch standard' },
-  { key: 'ownerless_meaningful', label: 'No Owner Assigned', desc: 'Connected+ leads with no assigned agent — clear ownership errors' },
-  { key: 'ai_no_next_action', label: 'AI Managed · No Next Action', desc: 'AI-enabled leads whose engine has nothing scheduled and nothing else covers them' },
-  // Not in Market lifecycle
-  { key: 'nim_recent', label: 'Not in Market · Recent (30d)', desc: 'Confirmed no current buying/selling intent within the last 30 days' },
-  { key: 'nim_recheck_due', label: 'Not in Market · Recheck Due', desc: 'Annual recheck due or coming within 30 days' },
-  { key: 'nim_possible_return', label: '🔄 Possible Return to Market', desc: 'Not in Market leads showing new inbound messages or real browsing activity again' },
-]
+// Smart lists were taken off the Clients tab on 2026-12-03 (Release 1.1). Counting their
+// badges read most of the 1 GB messages table and froze the whole Hub for 20+ minutes.
+// Each list's label, meaning and exact rule is kept in docs/SMART-LISTS.md; the rules
+// themselves still live in SMART_LIST_SQL (server/routes/clients.js), used by the Dashboard
+// and by automation audiences.
 
 // Per-view prefs: each tab / saved list / smart list stores its own columns under a
 // scoped key; the legacy global key stays as the baseline a new view starts from.
@@ -822,8 +788,6 @@ export default function Clients() {
   const [filterPanelOpen, setFilterPanelOpen] = useState(false)
   const [filterOptions, setFilterOptions] = useState({ zips: [], cities: [], sources: [], tags: [], viewed_cities: [] })
   const [dripCampaigns, setDripCampaigns] = useState([])
-  // Smart lists state lives up top with tab/savedLists so column prefs can key off the view.
-  const [smartCounts, setSmartCounts] = useState({})
   const [saveListOpen, setSaveListOpen] = useState(false)
   const [newListName, setNewListName] = useState('')
   const [editScoreId, setEditScoreId] = useState(null) // client id whose Realist Score is being edited inline
@@ -832,7 +796,6 @@ export default function Clients() {
   useEffect(() => {
     authFetch('/api/clients/filter-options').then(r => r.json()).then(d => { if (d && !d.error) setFilterOptions(d) }).catch(() => {})
     authFetch('/api/lists').then(r => r.json()).then(d => setSavedLists(Array.isArray(d) ? d : [])).catch(() => {})
-    authFetch('/api/clients/smart-lists').then(r => r.json()).then(d => setSmartCounts(d || {})).catch(() => {})
     authFetch('/api/drips').then(r => r.json()).then(d => setDripCampaigns(Array.isArray(d) ? d : (d.drips || d.rows || []))).catch(() => {})
   }, [])
 
@@ -1382,8 +1345,7 @@ export default function Clients() {
   React.useEffect(() => {
     const usp = new URLSearchParams(window.location.search)
     const smart = usp.get('smart'), tabQ = usp.get('tab'), listQ = usp.get('list'), sortQ = usp.get('sort')
-    if (smart) { setSmartList(smart); setActiveListId(null); setTab('all') }
-    else if (listQ) pendingListNameRef.current = listQ.toLowerCase()   // activated once savedLists load
+    if (listQ) pendingListNameRef.current = listQ.toLowerCase()   // activated once savedLists load
     else if (tabQ) setTab(tabQ)
     if (sortQ) setSortBy(sortQ)
     if (smart || tabQ || listQ || sortQ) window.history.replaceState({}, '', '/clients')
@@ -2236,25 +2198,6 @@ export default function Clients() {
           <div className="sierra-banner error">Sierra sync error: {sierraStatus.error}</div>
         )}
         {/* Sierra sync + Realist enrichment status moved to Updates → Systems tab. */}
-      </div>
-
-      {/* Smart Lists — server-computed segments. Positioned above the status tabs. This row
-          scrolls horizontally on its own (nowrap + overflow-x) since the list keeps growing. */}
-      <div className="client-tabs" style={{ marginBottom: 6, flexWrap: 'nowrap', overflowX: 'auto', WebkitOverflowScrolling: 'touch', paddingBottom: 4 }}>
-        <span style={{ fontSize: 14.5, fontWeight: 700, letterSpacing: '.04em', color: 'var(--text-muted)', alignSelf: 'center', marginRight: 4, textTransform: 'uppercase', flexShrink: 0 }}>Smart Lists</span>
-        {SMART_LISTS.map(sl => (
-          <button
-            key={sl.key}
-            className={`client-tab ${smartList === sl.key ? 'active' : ''}`}
-            style={{ flexShrink: 0 }}
-            onClick={() => { setSmartList(smartList === sl.key ? null : sl.key); setActiveListId(null); setTab('all') }}
-            title={sl.desc}
-          >
-            <span className="tab-dot" style={{ background: '#0ea5e9' }}></span>
-            {sl.label}
-            <span className="tab-count">{smartCounts[sl.key] ?? '·'}</span>
-          </button>
-        ))}
       </div>
 
       {/* Status Tabs - primary statuses always visible, others in dropdown */}

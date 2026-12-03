@@ -39,12 +39,33 @@ router.get('/status-counts', (req, res) => {
 const SMART_COUNT_TTL_MS = 2 * 60 * 1000
 let _smartCounts = { at: 0, data: null }
 
+// Badges that read the messages table are NOT counted here (2026-12-03). Eight smart lists
+// (responded_email, responded_text, cx_no_response, ...) test each lead's messages, which walks
+// most of the 1 GB communications table in random order: about 450,000 page reads per call.
+// On Render's network disk that froze the whole Hub for 20+ minutes on the first Clients open
+// after a restart, and again whenever the 2-minute cache had expired. ?heavy=1 includes them
+// (diagnostic only). The Clients page no longer shows smart lists at all (Release 1.1; every
+// rule is written up in docs/SMART-LISTS.md).
+const isHeavySmartList = key => /communications/i.test(SMART_LIST_SQL[key] || '')
+export const HEAVY_SMART_LISTS = () => Object.keys(SMART_LIST_SQL).filter(isHeavySmartList)
+
+// An old copy of the Clients page, still cached in someone's browser, can still ask the list
+// routes for one of those eight lists by name. That one request would freeze the Hub the same
+// way, so the read routes refuse it. Automation audiences call buildClientFilter directly and
+// are not affected.
+function refuseHeavySmartList(req, res) {
+  if (!req.query.smart || !isHeavySmartList(req.query.smart)) return false
+  res.status(409).json({ error: 'This smart list is switched off while the Hub is being repaired. Reload the page.' })
+  return true
+}
+
 router.get('/smart-lists', (req, res) => {
   // ?timing=1 reports how long each count takes. "The page is slow" is not a diagnosis;
   // this says WHICH list is slow, which is the only way to fix the right one.
   const timing = req.query.timing === '1' ? {} : null
+  const heavy = req.query.heavy === '1'
 
-  if (!timing && _smartCounts.data && Date.now() - _smartCounts.at < SMART_COUNT_TTL_MS) {
+  if (!timing && !heavy && _smartCounts.data && Date.now() - _smartCounts.at < SMART_COUNT_TTL_MS) {
     res.set('X-Cache', 'hit')
     res.set('X-Cache-Age-Ms', String(Date.now() - _smartCounts.at))
     return res.json(_smartCounts.data)
@@ -52,12 +73,13 @@ router.get('/smart-lists', (req, res) => {
 
   const out = {}
   for (const key of Object.keys(SMART_LIST_SQL)) {
+    if (!heavy && isHeavySmartList(key)) continue
     const t0 = Date.now()
     try { out[key] = db.get(`SELECT COUNT(*) n FROM clients WHERE merged_into IS NULL AND ${SMART_LIST_SQL[key]}`).n }
     catch (e) { out[key] = 0 }
     if (timing) timing[key] = Date.now() - t0
   }
-  if (!timing) {
+  if (!timing && !heavy) {
     _smartCounts = { at: Date.now(), data: out }
     res.set('X-Cache', 'miss')
   }
@@ -197,6 +219,7 @@ router.post('/:id/remove-fsbo', (req, res) => {
 // By default returns ALL matching IDs regardless of email/opt-out status.
 // Pass ?email_ready=1 to only return clients with valid email + not opted out (for bulk email button).
 router.get('/ids', (req, res) => {
+  if (refuseHeavySmartList(req, res)) return
   const lim = Math.floor(Number(req.query.limit))
   const limit = lim > 0 ? Math.min(lim, 50000) : 10000   // non-positive or junk = the default
   const filterInput = { ...req.query }
@@ -1093,6 +1116,7 @@ function listRowsFor(ids) {
 }
 
 router.get('/', (req, res) => {
+  if (refuseHeavySmartList(req, res)) return
   const lim = Math.floor(Number(req.query.limit))
   const limit = lim > 0 ? Math.min(lim, 5000) : 100   // non-positive or junk = the default (pass 2 binds one variable per id)
   const offset = Number(req.query.offset) || 0
