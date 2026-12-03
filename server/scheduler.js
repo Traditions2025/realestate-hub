@@ -668,29 +668,47 @@ const isFubWebEvent = (e) => !!(e.pageUrl || e.property || e.propertySearch) || 
 //
 // A scan that stops early (error, restart, request cap) leaves `fub_activity_scan` = a
 // list of DONE SEGMENTS, newest first: [{ high, low, resume }]. Every event id in
-// [low, high] is committed, and `resume` is the feed link that continues just below
-// `low`. Each segment is written in the SAME transaction as the page it covers. The next
-// run reads new events from the top until it reaches the first segment, then jumps
-// straight to that segment's `resume` link instead of re-reading pages it has done, and
-// so on down to the cursor. So:
-//   - every request is new work (plus at most one overlapping page per jump), and a run
-//     makes at most FUB_ACTIVITY_MAX_REQUESTS requests;
+// [low, high] is committed, and `resume` is the link of the last page read for that
+// segment, a page that holds `low` or events above it. Each segment is written in the
+// SAME transaction as the page it covers. The next run reads new events from the top
+// until it reaches the first segment, then jumps to that segment's `resume` link instead
+// of re-reading pages it has done, and so on down to the cursor. So:
+//   - every request is new work (plus the top page and one overlapping page per jump),
+//     and a run makes at most FUB_ACTIVITY_MAX_REQUESTS requests;
 //   - a backlog of any size is worked through FUB_ACTIVITY_MAX_REQUESTS pages per run,
 //     and more than that many pages of new events on top just becomes a new segment;
 //   - a segment without a usable resume link (or in the old {high, low} format) is
 //     dropped, not trusted: its events are simply processed again, which is harmless.
 //
+// A STORED LINK IS NOT TRUSTED (2026-12-03 review: F2a-F2c). FUB's real link format is
+// not known here: a cursor token can expire, an offset shifts when events are deleted
+// above it or can run past FUB's cap. So the page a jump lands on must reach back to the
+// segment's `low` (hold an event >= low): then nothing between `low` and that page can
+// have been skipped. If instead it is empty, lands below `low`, or FUB answers the link
+// with a 4xx, the segment is dropped and the span is re-read in order from the page the
+// scan was on. An empty page is the end of the feed only for the first (top) request;
+// anywhere else it stops the run without moving the cursor.
+//
 // OVERFLOW. If more than FUB_ACTIVITY_MAX_SEGMENTS segments pile up (new events arrive
 // faster than ~60 pages an hour, so runs never get back down to older segments), the
 // oldest are dropped (their events will be re-processed, nothing is skipped) and a
 // 'sync' failure 'fub_activity_overflow' is recorded for the team. The cursor never
-// jumps over unread events. If FUB returns an error on the same link run after run, no
-// progress is made; after FUB_ACTIVITY_STALL_LIMIT runs in a row with no new event
-// processed, a 'sync' failure 'fub_activity' is recorded (admin failures panel).
+// jumps over unread events.
+//
+// STALL. A run that does not reach the cursor is a stalled run unless it read further
+// down the feed than the run before it (`fub_activity_reached` = lowest event id read)
+// or it spent its whole request budget with no error and no dropped link (busy catching
+// up; if new events outpace it, OVERFLOW reports that). New events read at the top do
+// not count. After FUB_ACTIVITY_STALL_LIMIT stalled runs in a row a 'sync' failure
+// 'fub_activity' is recorded (admin failures panel).
 const FUB_ACTIVITY_MAX_REQUESTS = 60
 const FUB_ACTIVITY_MAX_SEGMENTS = 5
 const FUB_ACTIVITY_STALL_LIMIT = 3
 const FUB_EVENTS_LINK = /^(https:\/\/api\.followupboss\.com\/v1)?\/events\?/
+const FUB_EVENTS_TOP = '/events?limit=100&sort=-created'
+// FUB refusing a stored link (expired token, bad offset). 401/403/408/429 are about the
+// key or the rate, not the link: those stop the run like any other error.
+const isDeadFubLink = (status) => status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status)
 
 // Exported for test/sync-transaction-durability.test.mjs.
 export async function syncFubActivityIncremental() {
@@ -713,39 +731,71 @@ export async function syncFubActivityIncremental() {
     } catch {}
     if (baseline) segs = []
 
-    let link = '/events?limit=100&sort=-created'
+    let link = FUB_EVENTS_TOP
+    let check = null           // set when `link` is not the next link of the page just read: { anchor, jump?, back? }
     let cur = null             // the done range this run is building, contiguous from where it started
-    let maxSeen = cursor, processed = 0, updated = 0, stored = 0, requests = 0, progress = 0
+    let maxSeen = cursor, minRead = null, processed = 0, updated = 0, stored = 0, requests = 0, droppedLinks = 0
     let complete = false, failure = null
     const seenClient = new Set()
     try {
       while (link && requests < FUB_ACTIVITY_MAX_REQUESTS) {
         requests++
+        const thisLink = link, thisCheck = check
+        check = null
         const path = link.startsWith('http') ? link.replace('https://api.followupboss.com/v1', '') : link
-        const data = await fubGet(path)                 // network: no transaction is open
-        const events = data?.events || []
+        let data = null, dead = null
+        try {
+          data = await fubGet(path)                     // network: no transaction is open
+        } catch (err) {
+          if (!(thisCheck?.jump && isDeadFubLink(err.status))) throw err
+          dead = err                                    // FUB refuses the stored link
+        }
+        const events = data ? (data.events || []) : []
         if (!Array.isArray(events)) throw new Error('FUB /events returned no events array')
         const pageNext = data?._metadata?.nextLink || data?._metadata?.next || null
-        if (!events.length) { complete = true; break }
-        let crossed = false, jumpTo = null
+        if (thisCheck) {
+          // A stored (or re-fetched) link must land on a page that reaches back to `anchor`;
+          // an empty page, a 4xx or a page wholly below it may have skipped events.
+          const top = events.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0)
+          if (dead || top < thisCheck.anchor) {
+            const why = dead ? dead.message : (events.length ? `landed on event ${top}, below ${thisCheck.anchor}` : 'empty page')
+            if (!thisCheck.jump) throw new Error(`FUB /events re-read no longer reaches event ${thisCheck.anchor} (${why}); stopping so nothing is skipped`)
+            // Drop the segment and re-read its span in order, from the page the scan was on.
+            const { back } = thisCheck
+            droppedLinks++
+            cur = back.cur
+            if (!baseline) withTransaction(() => setSetting('fub_activity_scan', JSON.stringify(cur && FUB_EVENTS_LINK.test(back.link) ? [{ ...cur, resume: back.link }, ...segs] : segs)))
+            console.warn(`[scheduler] FUB activity: stored resume link unusable (${why}); re-reading that range in order`)
+            link = back.link
+            check = cur ? { anchor: cur.low } : null
+            continue
+          }
+        }
+        if (!events.length) {
+          // FUB gave a link to this page, so an empty page is not the end of the feed.
+          if (thisLink === FUB_EVENTS_TOP || baseline) { complete = true; break }
+          throw new Error('FUB /events returned an empty page for a next link; not treating it as the end of the feed')
+        }
+        let crossed = false, jumpTo = null, back = null
         withTransaction(() => {
           const prunePending = new Set()
           for (const e of events) {
             const eid = Number(e.id) || 0
             if (eid > maxSeen) maxSeen = eid
             if (cursor && eid <= cursor) { crossed = true; break }  // reached already-processed territory
+            if (minRead == null || eid < minRead) minRead = eid
             if (cur && eid >= cur.low && eid <= cur.high) continue  // overlap after a jump: already done
             // Passed a done segment entirely inside this page: its range joins ours.
             while (segs.length && eid < segs[0].low) { const s = segs.shift(); cur = { high: Math.max(cur?.high ?? s.high, s.high), low: Math.min(cur?.low ?? s.low, s.low) } }
             // Reached a done segment: merge it, and jump past it instead of re-reading it.
             if (segs.length && eid <= segs[0].high) {
               const s = segs.shift()
+              back = { cur, link: thisLink }        // where to re-read from if the jump fails
               cur = { high: Math.max(cur?.high ?? s.high, s.high), low: Math.min(cur?.low ?? s.low, s.low) }
               jumpTo = s.resume
               break
             }
             cur = { high: Math.max(cur?.high ?? eid, eid), low: Math.min(cur?.low ?? eid, eid) }
-            progress++
             if (!isFubWebEvent(e)) continue
             const pid = e.personId || e.person?.id
             if (!pid) continue
@@ -783,9 +833,12 @@ export async function syncFubActivityIncremental() {
           }
 
           // Checkpoint, in the same transaction as the writes it vouches for.
+          // `resume` is this page's own link (it holds cur.low or events above it), or after
+          // reaching a segment that segment's link, so a later jump can be checked.
           link = crossed ? null : (jumpTo || pageNext)
-          if (!baseline && cur && link && FUB_EVENTS_LINK.test(link)) {
-            let list = [{ ...cur, resume: link }, ...segs]
+          const resume = jumpTo || thisLink
+          if (!baseline && cur && link && FUB_EVENTS_LINK.test(resume)) {
+            let list = [{ ...cur, resume }, ...segs]
             if (list.length > FUB_ACTIVITY_MAX_SEGMENTS) {
               const dropped = list.slice(FUB_ACTIVITY_MAX_SEGMENTS)
               list = list.slice(0, FUB_ACTIVITY_MAX_SEGMENTS)
@@ -795,6 +848,7 @@ export async function syncFubActivityIncremental() {
             setSetting('fub_activity_scan', JSON.stringify(list))
           }
         })
+        if (jumpTo) check = { anchor: cur.low, jump: true, back }
         if (crossed) { complete = true; break }
         if (!link) complete = true
       }
@@ -808,12 +862,21 @@ export async function syncFubActivityIncremental() {
         if (top > cursor) setSetting('fub_last_event_id', String(top))
         setSetting('fub_activity_scan', '')
         setSetting('fub_activity_stalled_runs', '0')
+        setSetting('fub_activity_reached', '')
       })
     } else {
-      const stalled = progress ? 0 : (Number(getSetting('fub_activity_stalled_runs', 0)) || 0) + 1
-      setSetting('fub_activity_stalled_runs', String(stalled))
+      // See STALL above: new events on top do not count, getting further down does.
+      const reachedBefore = Number(getSetting('fub_activity_reached', '')) || 0
+      const deeper = minRead != null && (!reachedBefore || minRead < reachedBefore)
+      const busy = !failure && !droppedLinks && requests >= FUB_ACTIVITY_MAX_REQUESTS
+      const stalled = (deeper || busy) ? 0 : (Number(getSetting('fub_activity_stalled_runs', 0)) || 0) + 1
+      withTransaction(() => {
+        setSetting('fub_activity_stalled_runs', String(stalled))
+        if (minRead != null) setSetting('fub_activity_reached', String(minRead))
+      })
       if (stalled >= FUB_ACTIVITY_STALL_LIMIT) {
-        recordFailure('sync', { ref: 'fub_activity', summary: `FUB activity sync has made no progress for ${stalled} runs in a row`, error: failure || 'no new events processed' })
+        recordFailure('sync', { ref: 'fub_activity', summary: `FUB activity sync has not got closer to its cursor for ${stalled} runs in a row`,
+          error: failure || (droppedLinks ? `dropped ${droppedLinks} unusable resume link(s); the range cannot be re-read down to the cursor in one run` : 'no progress toward the cursor') })
       }
       console.warn(`[scheduler] FUB activity: stopped after ${requests} requests without reaching the cursor${failure ? ` (${failure.message})` : ''}; resuming from the checkpoint next run${stalled ? ` (no progress, ${stalled} run(s) in a row)` : ''}`)
     }

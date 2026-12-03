@@ -274,7 +274,7 @@ test('FUB activity: an error mid-scan keeps the committed pages; the resume skip
   assert.equal(db.getSetting('fub_last_event_id'), '1000', 'cursor not advanced')
   const [seg, ...rest] = JSON.parse(db.getSetting('fub_activity_scan'))
   assert.deepEqual({ high: seg.high, low: seg.low }, { high: 1300, low: 1201 }, 'done segment committed with its page')
-  assert.match(seg.resume, /next=2$/, 'and the link that continues below it')
+  assert.equal(seg.resume, '/events?limit=100&sort=-created', 'and the link of the page holding its low end (a jump must land back on it)')
   assert.deepEqual(rest, [])
 
   // Ten new events arrived on top in the meantime.
