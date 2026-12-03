@@ -274,3 +274,17 @@ test('monitor: the status data needs no disk scan and lists running reservations
   assert.deepEqual(s.reservations.map(x => x.op), ['nightly snapshot'])
   guard.release(r.token); realDisk()
 })
+
+test('a checker process that cannot even start ends the verification with an error (re-review N1)', async () => {
+  const snap = await backup.snapshotLiveDb('test-nostart')
+  const t0 = Date.now()
+  const v = await Promise.race([
+    backup.verifyBackupFile(snap.path, { record: false, _execPathForTest: join(DIR, 'no-such-node-binary') }),
+    new Promise(r => setTimeout(() => r({ hung: true }), 10000)),
+  ])
+  assert.ok(!v.hung, 'verification returned instead of waiting forever')
+  assert.equal(v.ok, false)
+  assert.match(v.reason, /could not (start|run)|closed|exited/)
+  assert.ok(Date.now() - t0 < 10000)
+  unlinkSync(snap.path)
+})

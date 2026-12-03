@@ -54,7 +54,10 @@ router.post('/backup-now', requirePermission('settings.edit'), async (_req, res)
   const r = reserve('manual Drive snapshot', Math.ceil((existsSync(live) ? statSync(live).size : 0) * 1.05))
   if (!r.ok) return res.status(507).json({ error: r.reason })
   try {
-    await onlineBackup(tmp)
+    let longest = 0
+    const t0 = Date.now()
+    await onlineBackup(tmp, 256, (ms) => { if (ms > longest) longest = ms })
+    console.log(`[backup] manual Drive snapshot: ${((Date.now() - t0) / 1000).toFixed(1)} s, longest step ${longest} ms`)
     const v = await verifyBackupFile(tmp, { record: false })
     if (!v.ok) return res.status(500).json({ error: 'the snapshot did not verify: ' + (v.reason || v.integrity) })
     res.json(await backupDbToGDrive(tmp))

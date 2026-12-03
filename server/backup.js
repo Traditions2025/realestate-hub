@@ -455,19 +455,27 @@ export async function backupDbViaEmail() {
 // re-checking. Only the nightly job and a restore call this in production. A .gz is unpacked
 // to a staging file first, with its exact size (gzip trailer) reserved; on a full disk the
 // check is skipped, never forced.
-function integrityInProcess(path, timeoutMs = 30 * 60000) {
+function integrityInProcess(path, timeoutMs = 30 * 60000, execPath = undefined) {
   return new Promise((resolve) => {
-    let settled = false, result = null
-    const child = fork(fileURLToPath(new URL('./backup-verify-worker.js', import.meta.url)), [path], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })
-    const timer = setTimeout(() => { result = { error: 'verification timed out' }; try { child.kill('SIGKILL') } catch {} }, timeoutMs)
-    child.once('message', (m) => { result = result || m })
-    child.once('error', (e) => { result = result || { error: e.message } })
-    // Resolve only when the process is GONE, so its file handle is closed before cleanup.
-    child.once('exit', (code, signal) => {
+    let settled = false, result = null, stderr = ''
+    const done = (fallback) => {
       if (settled) return
       settled = true; clearTimeout(timer)
-      resolve(result || { error: `verifier exited (${signal || code})` })
-    })
+      resolve(result || fallback)
+    }
+    let child
+    try {
+      child = fork(fileURLToPath(new URL('./backup-verify-worker.js', import.meta.url)), [path], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], ...(execPath ? { execPath } : {}) })
+    } catch (e) { return resolve({ error: `verifier could not start: ${e.message}` }) }
+    const timer = setTimeout(() => { result = result || { error: 'verification timed out' }; try { child.kill('SIGKILL') } catch {} }, timeoutMs)
+    child.stderr?.on('data', (d) => { if (stderr.length < 2000) stderr += d })
+    child.once('message', (m) => { result = result || m })
+    // A process that never STARTED (e.g. out of memory at 2 AM) emits 'error' and 'close' but
+    // never 'exit' (re-review N1): finish on any of them, or the nightly run would wait forever.
+    child.once('error', (e) => { result = result || { error: `verifier could not run: ${e.message}` }; if (child.pid == null) done(result) })
+    // Otherwise resolve only when the process is GONE, so its file handle is closed before cleanup.
+    child.once('exit', (code, signal) => done({ error: `verifier exited (${signal || code})${stderr ? ': ' + stderr.trim().slice(0, 300) : ''}` }))
+    child.once('close', (code, signal) => done({ error: `verifier closed (${signal || code})` }))
   })
 }
 // Uncompressed size of a .gz from its trailer (ISIZE, the last 4 bytes; exact below 4 GB).
@@ -492,6 +500,7 @@ async function recordVerification(path, result) {
 export async function verifyBackupFile(path, opts = {}) {
   const record = opts.record !== false
   const timeoutMs = opts.timeoutMs || 30 * 60000
+  const execPath = opts._execPathForTest
   let tmp = null, res = null
   try {
     if (!existsSync(path)) return (res = { ok: false, reason: 'file missing' })
@@ -505,7 +514,7 @@ export async function verifyBackupFile(path, opts = {}) {
       try {
         tmp = join(DB_DIR, `verify-staging-${Date.now()}.db`)
         await decompressFile(path, tmp)
-        const v = looksLikeSqlite(tmp) ? await integrityInProcess(tmp, timeoutMs) : { error: 'not a SQLite database' }
+        const v = looksLikeSqlite(tmp) ? await integrityInProcess(tmp, timeoutMs, execPath) : { error: 'not a SQLite database' }
         if (v.error) return (res = { ok: false, reason: v.error })
         return (res = { ok: v.integrity === 'ok' && v.clients != null, integrity: v.integrity, clients: v.clients, sizeKb: Math.round(s.size / 1024), compressed: true })
       } finally {
@@ -514,7 +523,7 @@ export async function verifyBackupFile(path, opts = {}) {
       }
     }
     if (!looksLikeSqlite(target)) return (res = { ok: false, reason: 'not a SQLite database' })
-    const v = await integrityInProcess(target, timeoutMs)
+    const v = await integrityInProcess(target, timeoutMs, execPath)
     if (v.error) return (res = { ok: false, reason: v.error })
     return (res = { ok: v.integrity === 'ok' && v.clients != null, integrity: v.integrity, clients: v.clients, sizeKb: Math.round(s.size / 1024), compressed: false })
   } catch (e) { return (res = { ok: false, reason: e.message }) }
