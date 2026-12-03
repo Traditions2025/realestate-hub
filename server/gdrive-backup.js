@@ -13,7 +13,7 @@ import { fileURLToPath } from 'url'
 import zlib from 'zlib'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const DB_DIR = process.env.DB_DIR || join(__dirname, '..')
+import { DB_DIR } from './db-dir.js'   // single source of truth; see db-dir.js
 const DB_PATH = join(DB_DIR, 'realestate-hub.db')
 const ROOT_FOLDER = 'Matt Smith Team Hub'
 const SUB_FOLDER = 'Render'

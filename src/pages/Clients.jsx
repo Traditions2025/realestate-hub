@@ -634,6 +634,23 @@ export default function Clients() {
   const [tab, setTab] = useState('all') // default to All; 'active', 'prime', 'all'
   const [filter, setFilter] = useState({ type: '' })
   const [search, setSearch] = useState('')
+  // What is typed in the search box. The list (and its request) follows `search`, which trails
+  // the typing by 300 ms, so typing "woodland" is one request, not eight. Code that sets
+  // `search` directly (clear, saved list, back-navigation) is mirrored into the box.
+  const [searchInput, setSearchInput] = useState('')
+  // The value the debounce itself last sent. Only a `search` change made elsewhere is copied
+  // back into the box; copying the debounce's own value back could overwrite a keystroke typed
+  // while the list re-rendered (review finding, 2026-12-03).
+  const debouncedSearch = useRef(null)
+  useEffect(() => {
+    if (search !== debouncedSearch.current) setSearchInput(search)
+    debouncedSearch.current = null
+  }, [search])
+  useEffect(() => {
+    if (searchInput === search) return
+    const t = setTimeout(() => { debouncedSearch.current = searchInput; setSearch(searchInput) }, 300)
+    return () => clearTimeout(t)
+  }, [searchInput]) // eslint-disable-line react-hooks/exhaustive-deps
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState(null)
   const [editingOriginal, setEditingOriginal] = useState(null)
@@ -1073,8 +1090,9 @@ export default function Clients() {
   }
 
   // Initial load - no auto-sync (would be too heavy with all leads)
+  // The list itself is NOT loaded here: the filter effect below also runs on mount and loads
+  // it. Calling load() in both sent every Clients page open to the server twice.
   useEffect(() => {
-    load()
     // Load last sync info + health
     authFetch('/api/sierra/sync-log').then(r => r.json()).then(logs => {
       if (logs.length > 0) setSyncLog(logs[0])
@@ -1292,7 +1310,9 @@ export default function Clients() {
     const nav = loadClientsNav(); if (!nav?.restore) return
     if (nav.restore.activeListId != null) setActiveListId(nav.restore.activeListId)
     if (typeof nav.restore.search === 'string') setSearch(nav.restore.search)
-    if (nav.restore.advFilters) setAdvFilters(nav.restore.advFilters)
+    // Only when they differ: a restored copy is always a NEW object, so setting an identical one
+    // re-ran the filter effect and fetched the same list again.
+    if (nav.restore.advFilters && JSON.stringify(nav.restore.advFilters) !== JSON.stringify(advFilters)) setAdvFilters(nav.restore.advFilters)
     if (nav.scrollY) setTimeout(() => { try { window.scrollTo(0, nav.scrollY) } catch {} }, 400)
   }, [])
 
@@ -1518,6 +1538,7 @@ export default function Clients() {
     })
     setTab('all')
     setSearch('')
+    setSearchInput('')   // also drops a keystroke still inside the 300 ms debounce
     setActiveListId(null)
   }
 
@@ -2272,7 +2293,7 @@ export default function Clients() {
       </div>
 
       <div className="toolbar">
-        <input type="text" placeholder="Search name, email, phone, address, city, zip..." value={search} onChange={e => setSearch(e.target.value)} className="search-input" />
+        <input type="text" placeholder="Search name, email, phone, address, city, zip..." value={searchInput} onChange={e => setSearchInput(e.target.value)} className="search-input" />
         <select value={activeListId || ''} onChange={e => loadSavedList(e.target.value ? Number(e.target.value) : null)} title="Saved lists">
           <option value="">— Saved Lists —</option>
           {savedLists.map(l => (

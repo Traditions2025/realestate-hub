@@ -48,21 +48,24 @@ test('failures: recordFailure never throws on bad input', () => {
 })
 
 // ---------- backup verification ----------
-test('backup: a fresh disk backup verifies as a usable database', () => {
+// verifyBackupFile / getBackupHealth became async in dafeb2e (2026-11-25) and these
+// three tests were never updated, so they compared a Promise and failed every run
+// since. Production callers already await them (backup.js:394, :414; admin.js:847).
+test('backup: a fresh disk backup verifies as a usable database', async () => {
   const b = backupDbToDisk('test')
   assert.ok(b.path, 'backup file was created: ' + JSON.stringify(b))
-  const v = verifyBackupFile(b.path)
+  const v = await verifyBackupFile(b.path)
   assert.equal(v.ok, true, 'integrity: ' + JSON.stringify(v))
   assert.equal(v.integrity, 'ok')
   assert.ok(v.clients >= 1, 'clients table is queryable in the backup')
 })
 
-test('backup: verifyBackupFile rejects a missing / bogus file', () => {
-  assert.equal(verifyBackupFile(join(DIR, 'nope.db')).ok, false)
+test('backup: verifyBackupFile rejects a missing / bogus file', async () => {
+  assert.equal((await verifyBackupFile(join(DIR, 'nope.db'))).ok, false)
 })
 
-test('backup: health snapshot reports a fresh, verified, non-stale backup', () => {
-  const h = getBackupHealth()
+test('backup: health snapshot reports a fresh, verified, non-stale backup', async () => {
+  const h = await getBackupHealth()
   assert.ok(h.count >= 1)
   assert.equal(h.stale, false, 'a just-made backup is not stale')
   assert.equal(h.verified, true)

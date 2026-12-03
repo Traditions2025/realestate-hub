@@ -2,11 +2,12 @@ import Database from 'better-sqlite3'
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, renameSync, readdirSync, copyFileSync, openSync, fsyncSync, closeSync, unlinkSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
+import { DB_DIR, UNDER_TEST } from './db-dir.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
-// Use persistent disk path on Render if mounted, otherwise local
-const DB_DIR = process.env.DB_DIR || join(__dirname, '..')
+// DB_DIR: persistent disk on Render, repo root locally, a private temp dir under
+// `node --test`. Resolved once in db-dir.js so every module agrees.
 const DB_PATH = join(DB_DIR, 'realestate-hub.db')
 
 let db            // sql.js-compatible shim over a live better-sqlite3 connection
@@ -94,7 +95,9 @@ export async function initDb() {
   const wantBoth = () => existsSync(DB_PATH) && existsSync(backupDir)
   const wantEither = () => existsSync(DB_PATH) || existsSync(backupDir)
   // First wait for ANY signal that the disk mounted at all
-  while (!wantEither() && attempts < 60) {
+  // Skipped under the test runner: there is no async disk mount, and a fresh
+  // temp dir would otherwise wait the full 40s in every test file.
+  while (!UNDER_TEST && !wantEither() && attempts < 60) {
     console.log(`[db] waiting for /data to mount... (${attempts+1}/60)`)
     await new Promise(r => setTimeout(r, 500))
     attempts++
@@ -102,7 +105,7 @@ export async function initDb() {
   // Then wait briefly for the OTHER path so we don't make a decision
   // based on a half-mounted disk
   const settleStart = attempts
-  while (!wantBoth() && attempts < settleStart + 20) {
+  while (!UNDER_TEST && !wantBoth() && attempts < settleStart + 20) {
     await new Promise(r => setTimeout(r, 500))
     attempts++
   }
@@ -2282,6 +2285,31 @@ export async function initDb() {
   } catch (e) {
     console.error('[migration] Client columns failed:', e.message)
   }
+
+  // CLIENTS-LIST INDEXES (P0-2, 2026-12-02). These three ALREADY EXIST IN PRODUCTION: commit
+  // 3d7f1dc created them and its revert removed the code but (as a revert does) not the
+  // indexes. Declaring them here makes the code describe the production schema again; on
+  // production they are no-ops. They must come AFTER the column migration above - placed
+  // earlier (as 3d7f1dc did) two of them silently failed on a fresh database, because
+  // last_fub_activity_at did not exist yet.
+  //   idx_clients_sierra_upd: the default sort (recent_activity) becomes an ordered index walk
+  //     that stops at the page size; DESC so ties come out in id order, matching the list's
+  //     `id ASC` tiebreak with no extra sort.
+  // Known cost of idx_clients_status_visit, measured without sqlite_stat1 (production's state):
+  // the planner takes it for ANY `status = ?` filter, so a status tab sorted by anything but
+  // last visit reads its rows in index order instead of one sequential scan.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_fub_activity ON clients(last_fub_activity_at DESC)') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_sierra_upd ON clients(sierra_update_date DESC)') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_status_visit ON clients(status, last_fub_activity_at DESC)') } catch {}
+  // NEW, NOT YET IN PRODUCTION - needs the owner's approval before release (building it scans
+  // the whole clients table under a write lock). Serves the two statements every Clients page
+  // load runs, from the index alone:
+  //   status tab page  SEARCH .. USING COVERING INDEX (status=? AND merged_into=?), no sort
+  //   COUNT(*)         status tab: same; All tab: SCAN .. USING COVERING INDEX (~1 MB, not the table)
+  // Measured cost without sqlite_stat1: a status tab sorted by a column this index does not
+  // order (e.g. name) reads its rows in index order, and three smart lists / one dashboard
+  // count got 10-30% slower. See the stream-3 report for the numbers.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_status_live_upd ON clients(status, merged_into, sierra_update_date DESC)') } catch {}
 
   // Migration: add notes_log + completed_at to tasks
   try {
