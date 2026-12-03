@@ -18,5 +18,5 @@ test('the default sort is still recent_activity, so the UI is unchanged', () => 
 
 test('every sort option is a bare column expression, never interpolated input', () => {
   // orderBy is spliced straight into the SQL, so it must only ever come from this map
-  assert.match(src, /const orderBy = SORT_OPTIONS\[sortKey\] \|\| SORT_OPTIONS\.recent_activity/)
+  assert.match(src, /const orderBy = \(Object\.hasOwn\(SORT_OPTIONS, sortKey\) && SORT_OPTIONS\[sortKey\]\) \|\| SORT_OPTIONS\.recent_activity/)   // security release: own keys only (no `constructor`)
 })
