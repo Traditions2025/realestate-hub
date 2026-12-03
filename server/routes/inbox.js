@@ -58,6 +58,39 @@ function phoneKey(p) {
   const digits = String(p).replace(/\D/g, '')
   return digits.length >= 10 ? digits.slice(-10) : null
 }
+
+// ---- Thread reads: the NEWEST messages, in true time order (2026-12-02) ----
+// The thread endpoints were `ORDER BY occurred_at ASC LIMIT 500`, which for any longer
+// conversation returned the START of it and dropped everything recent.
+// occurred_at is also stored in two formats, both UTC: toISOString() from nearly every
+// writer ('2026-12-01T15:00:00.000Z'), and SQLite datetime('now') ('2026-12-01 15:00:00')
+// on rows /api/email/backfill-thread-log copies from email_log.sent_at. As strings 'T'
+// sorts after ' ', so within one day string order is wrong; across days it is right.
+// So: take the newest `limit` by string order (one index walk; a shorter thread is then
+// complete). Any row the string order wrongly put below the cut is within a day of the
+// cut row, so also read the rows from two days before the cut row's day up to it (the
+// margin also covers any UTC offset a caller of /incoming might send), sort by real time
+// and keep the newest `limit`. Nothing outside that window can be newer than what is
+// inside it, and every read is an index range.
+const occMs = (v) => {
+  if (v == null || v === '') return -Infinity
+  const s = String(v)
+  const t = Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? s.replace(' ', 'T') + 'Z' : s)
+  return Number.isNaN(t) ? -Infinity : t
+}
+const byOccurred = (a, b) => (occMs(a.occurred_at) - occMs(b.occurred_at)) || ((a.id || 0) - (b.id || 0))
+const THREAD_LIMIT = 500
+function newestThreadRows(where, params, limit = THREAD_LIMIT) {
+  const top = db.all(`SELECT * FROM communications WHERE ${where} ORDER BY occurred_at DESC LIMIT ?`, [...params, limit])
+  if (top.length < limit) return top.sort(byOccurred)
+  const edge = String(top[top.length - 1].occurred_at || '')
+  const more = /^\d{4}-\d{2}-\d{2}/.test(edge)
+    ? db.all(`SELECT * FROM communications WHERE ${where} AND occurred_at >= ? AND occurred_at < ?`,
+      [...params, new Date(Date.parse(edge.slice(0, 10) + 'T00:00:00Z') - 2 * 86400000).toISOString().slice(0, 10), edge])
+    : db.all(`SELECT * FROM communications WHERE ${where}`, params)   // cut row has no date: read it all
+  const seen = new Set(top.map(r => r.id))
+  return top.concat(more.filter(r => !seen.has(r.id))).sort(byOccurred).slice(-limit)
+}
 // Match an incoming sender to a hub client: email exact (case-insensitive) or phone.
 // When several duplicate leads share the same phone/email, an inbound reply must
 // land on the SAME record that holds the outgoing side of the conversation — not
@@ -224,9 +257,14 @@ router.get('/', (req, res) => {
 
   const where = []
   const params = []
-  if (folder === 'sent') where.push("direction = 'outgoing'")
+  // Unread filter: `+direction` stops the planner using idx_comm_dir_time, which it
+  // otherwise prefers (no sqlite_stat1) and then walks every incoming/outgoing row in
+  // time order looking for the few unread ones (measured 59 ms inbox, 155 ms sent, on a
+  // 165k-row copy). idx_comm_status (status, occurred_at) answers it in about 1 ms.
+  const dir = unreadOnly ? '+direction' : 'direction'
+  if (folder === 'sent') where.push(`${dir} = 'outgoing'`)
   else if (folder === 'closed') where.push("status = 'closed'")
-  else where.push("direction = 'incoming' AND status != 'closed'")   // inbox
+  else where.push(`${dir} = 'incoming' AND status != 'closed'`)   // inbox
   if (unreadOnly) where.push("status = 'unread'")
   if (channels.length) { where.push(`channel IN (${channels.map(() => '?').join(',')})`); params.push(...channels) }
   const sql = `SELECT ${listColumns()} FROM communications WHERE ${where.join(' AND ')} ORDER BY occurred_at DESC LIMIT 1000`
@@ -492,14 +530,21 @@ router.post('/comm/:id/transcribe', async (req, res) => {
 
 router.get('/thread/:clientId', (req, res) => {
   const cid = Number(req.params.clientId)
-  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC LIMIT 500', [cid])
+  // Newest 500, oldest first: all three callers expect ascending (Inbox renders it as-is;
+  // the profile and the Clients drawer reverse it themselves). See newestThreadRows.
+  const rows = newestThreadRows('client_id = ?', [cid])
   // Group texts are stored ONCE with client_id NULL + a conversation_sid (they belong to
   // no single profile). Surface every group conversation this lead is part of on their
   // profile: match by the group's participant list (group_meta) or by phone on any row.
   try {
     const client = db.get('SELECT phone FROM clients WHERE id = ?', [cid])
     const k = client && client.phone ? phoneKey(client.phone) : null
-    const groupRows = db.all('SELECT * FROM communications WHERE conversation_sid IS NOT NULL ORDER BY occurred_at ASC LIMIT 1000')
+    // Detection reads every group row, but only the columns it needs. It was the OLDEST
+    // 1000 group rows (SELECT *), so once the team had sent more than that, a newer group
+    // never appeared on its members' profiles. `> ''` rather than IS NOT NULL: without
+    // sqlite_stat1 the planner full-scans the table for IS NOT NULL (measured 84 ms on a
+    // 165k-row copy) but range-scans idx_comm_conversation for this (4 ms).
+    const groupRows = db.all("SELECT conversation_sid, client_id, from_addr, to_addr, group_meta FROM communications WHERE conversation_sid > ''")
     const mySids = new Set()
     for (const g of groupRows) {
       if (g.client_id === cid) { mySids.add(g.conversation_sid); continue }
@@ -511,9 +556,13 @@ router.get('/thread/:clientId', (req, res) => {
       } catch {}
     }
     if (mySids.size) {
+      // Full rows for this lead's own groups only, the newest 500 of them.
       const seen = new Set(rows.map(r => r.id))
-      for (const g of groupRows) if (mySids.has(g.conversation_sid) && !seen.has(g.id)) { rows.push(g); seen.add(g.id) }
-      rows.sort((a, b) => String(a.occurred_at || '').localeCompare(String(b.occurred_at || '')))
+      const sids = [...mySids]
+      for (const g of newestThreadRows(`conversation_sid IN (${sids.map(() => '?').join(',')})`, sids)) {
+        if (!seen.has(g.id)) { rows.push(g); seen.add(g.id) }
+      }
+      rows.sort(byOccurred)
     }
   } catch (e) { console.error('[thread] group-merge:', e.message) }
   // Decorate OUTGOING emails with tracked engagement (SendGrid Event Webhook summaries on
@@ -560,7 +609,7 @@ router.post('/thread/:clientId/assign', (req, res) => {
 router.get('/unknown-thread', (req, res) => {
   const key = String(req.query.key || '')
   if (!key) return res.json([])
-  res.json(db.all('SELECT * FROM communications WHERE thread_key = ? AND client_id IS NULL ORDER BY occurred_at ASC LIMIT 500', [key]))
+  res.json(newestThreadRows('thread_key = ? AND client_id IS NULL', [key]))   // newest 500, oldest first
 })
 router.post('/unknown-thread/read', (req, res) => {
   const key = String(req.body?.key || '')
@@ -1961,7 +2010,7 @@ router.post('/group-reply', async (req, res) => {
 router.get('/group-thread', (req, res) => {
   const sid = String(req.query.sid || '')
   if (!sid) return res.json([])
-  const rows = db.all('SELECT * FROM communications WHERE conversation_sid = ? ORDER BY occurred_at ASC LIMIT 500', [sid])
+  const rows = newestThreadRows('conversation_sid = ?', [sid])   // newest 500, oldest first
   try { db.run("UPDATE communications SET status='read' WHERE conversation_sid=? AND status='unread'", [sid]) } catch {}
   res.json(rows)
 })
@@ -2081,7 +2130,7 @@ function threadTranscript(rows) {
 // the key moves so the Inbox never shows an old draft as fresh.
 export async function classifyLatestInbound(cid) {
   const ai = getAiClient(); if (!ai) return null
-  const rows = db.all('SELECT * FROM communications WHERE client_id=? ORDER BY occurred_at ASC', [Number(cid)])
+  const rows = db.all('SELECT * FROM communications WHERE client_id=? ORDER BY occurred_at ASC', [Number(cid)]).sort(byOccurred)
   const inc = latestIncoming(rows); if (!inc) return null
   const existing = db.get('SELECT based_on_msg_id, intent FROM inbox_ai WHERE client_id=?', [Number(cid)])
   if (existing && existing.based_on_msg_id === inc.id && existing.intent) return existing.intent
@@ -2153,7 +2202,7 @@ router.get('/thread/:clientId/ai', (req, res) => {
   const cid = Number(req.params.clientId)
   const client = db.get('SELECT id FROM clients WHERE id = ?', [cid])
   if (!client) return res.status(404).json({ error: 'Client not found' })
-  const rows = db.all('SELECT id, direction, channel, occurred_at FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid])
+  const rows = db.all('SELECT id, direction, channel, occurred_at FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid]).sort(byOccurred)
   const inc = latestIncoming(rows)
   const row = db.get('SELECT * FROM inbox_ai WHERE client_id = ?', [cid])
   const parse = (s) => { try { return JSON.parse(s || 'null') } catch { return null } }
@@ -2174,7 +2223,7 @@ router.post('/thread/:clientId/ai/suggest', async (req, res) => {
   const cid = Number(req.params.clientId)
   const client = db.get('SELECT * FROM clients WHERE id = ?', [cid])
   if (!client) return res.status(404).json({ error: 'Client not found' })
-  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid])
+  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid]).sort(byOccurred)
   const inc = latestIncoming(rows)
   // No inbound? Still draft — as proactive OUTREACH instead of a reply (the lead-profile
   // composer offers "Suggested reply" on any lead, including ones who've never written back).
@@ -2193,7 +2242,7 @@ router.post('/thread/:clientId/ai/adjust', async (req, res) => {
   const cid = Number(req.params.clientId)
   const client = db.get('SELECT * FROM clients WHERE id = ?', [cid])
   if (!client) return res.status(404).json({ error: 'Client not found' })
-  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid])
+  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid]).sort(byOccurred)
   const { instruction, context, current } = req.body || {}
   const MAP = { shorter: 'Make it noticeably shorter and tighter while keeping the personal hook.', casual: 'Make it warmer and more casual, like texting a friend, still professional enough to send.', direct: 'Make it more direct and to the point, without losing warmth.', warmer: 'Make it warmer and more personal.', regenerate: 'Rewrite it fresh, same intent, new wording and a new natural opening.' }
   const out = await generateReply(client, rows, MAP[instruction] || (instruction ? '' : 'Rewrite the reply.'), context, current)
