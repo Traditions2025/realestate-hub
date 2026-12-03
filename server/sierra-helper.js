@@ -334,7 +334,7 @@ export function processLead(lead, sierraStatusOverride) {
   }
 }
 
-const SIERRA_API_KEY = process.env.SIERRA_API_KEY || 'b97e3302-1985-46a4-9032-cb92e5cb3dd8'
+const SIERRA_API_KEY = process.env.SIERRA_API_KEY || (console.error('[sierra] SIERRA_API_KEY is not set: Sierra will refuse every API call until it is configured'), '') // no committed fallback (P0-7)
 const SIERRA_API_URL = 'https://api.sierrainteractivedev.com'
 
 export async function sierraGet(endpoint, params = {}) {

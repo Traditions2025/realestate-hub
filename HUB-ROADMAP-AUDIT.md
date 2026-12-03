@@ -35,7 +35,7 @@ Verified against the live codebase on 2026-08-21 (schema in `server/database.js`
 ## Phase 0 — Production Safety Audit (auth) — 🟡 PARTIAL
 
 **Current implementation (`server/routes/auth.js`, verified):**
-- Single shared `TEAM_PASSWORD` (env, default `mattsmithteam2026`).
+- Single shared `TEAM_PASSWORD` (env; its former hardcoded default was removed from `server/routes/users.js` on 2026-12-02 and must be treated as compromised and rotated - see P0-7).
 - Stateless **HMAC-signed token**: `base64url(payload).HMAC-SHA256(payload, TOKEN_SECRET)`. Payload = `{t:'team', iat, exp}`. **30-day expiry.**
 - Sent as `x-auth-token` header; `requireAuth` verifies signature + expiry on every `/api/*`.
 - Public exceptions (correct): `/api/auth/login|verify`, `/api/db-status`, `/api/health`, `/api/sierra/webhook`, `/api/inbox/parse-inbound|twilio-inbound|twilio-status`, `/api/voice/*` (Twilio-signed), `/api/social-media/img/*`, n8n queue/result, `/api/track/beacon`, `/track.js`, and query-token media/recording/stream proxies.

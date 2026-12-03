@@ -6,7 +6,8 @@ import { statfsSync, readFileSync, existsSync, appendFileSync, writeFileSync } f
 import { initDb, getDbStatus } from './database.js'
 import db from './database.js'
 
-import authRouter, { requireAuth } from './routes/auth.js'
+import authRouter, { requireAuth, requirePermission } from './routes/auth.js'
+import { logAudit } from './auth/audit.js'
 import bookingRouter from './routes/booking.js'
 import usersRouter, { ensureOwnerSeed } from './routes/users.js'
 import adminRouter from './routes/admin.js'
@@ -967,10 +968,12 @@ async function start() {
       res.json({ orphans: orphans.length, linked })
     } catch (e) { res.status(500).json({ error: e.message }) }
   })
-  // Send a one-off test text (verify outbound works end to end).
-  app.post('/api/settings/twilio/test-send', async (req, res) => {
+  // Send a one-off test text (verify outbound works end to end). Texts an arbitrary number,
+  // so it is an admin operation: settings.edit, and an audit row (last 4 digits only).
+  app.post('/api/settings/twilio/test-send', requirePermission('settings.edit'), async (req, res) => {
     const { to, body } = req.body || {}
     if (!to) return res.status(400).json({ error: 'to (phone number) is required' })
+    logAudit({ action: 'twilio.test_send', entity_type: 'phone', entity_id: String(to).replace(/\D/g, '').slice(-4), req })
     try {
       const { sendSms } = await import('./twilio.js')
       const base = process.env.HUB_BASE_URL || 'https://realestate-hub-1rzu.onrender.com'

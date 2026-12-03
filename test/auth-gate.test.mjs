@@ -1,0 +1,291 @@
+// AUTH GATE REGRESSION SUITE (P0-5, P0-7 jti, admin permission) - Stream 1, 2026-12-02.
+//
+// The gate used to decide "is this an API call?" with a case-SENSITIVE `startsWith('/api/')`,
+// while Express routes case-INSENSITIVELY. So GET /API/clients reached the clients router
+// with no token at all. Its public exemptions had the same flaw in the other direction:
+// they were method-agnostic and compared paths exactly, so PUT /api/clients/fb-webhook
+// (exempt because Zapier POSTs there) reached the authenticated PUT /:id handler, and
+// /api/voice/Token or /api/voice/token/ slipped past the "except /api/voice/token" carve-out.
+//
+// Everything here runs the REAL auth router + requireAuth + the real clients, users and
+// social-media routers on a bare Express app wired in the same order as server/index.js.
+// server/index.js is never started (it boots the scheduler). Requests go over raw
+// http/net sockets on purpose: fetch() normalises `.`/`..` and case-folds nothing, but it
+// DOES rewrite dot segments, which would hide exactly the variants under test.
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import net from 'node:net'
+import crypto from 'node:crypto'
+import { readFileSync } from 'node:fs'
+
+// A per-run random signing key. Never printed; never a literal in the repo.
+process.env.TOKEN_SECRET = crypto.randomBytes(32).toString('hex')
+
+const { initDb } = await import('../server/database.js')
+await initDb()
+const db = (await import('../server/database.js')).default
+const express = (await import('express')).default
+const cors = (await import('cors')).default
+const { hashPassword } = await import('../server/auth/passwords.js')
+const authMod = await import('../server/routes/auth.js')
+const { requireAuth, requirePermission } = authMod
+const clientsRouter = (await import('../server/routes/clients.js')).default
+const usersRouter = (await import('../server/routes/users.js')).default
+const socialRouter = (await import('../server/routes/socialmedia.js')).default
+
+// ---- fixtures: synthetic only ("Test Account") -------------------------------------------
+const PW = 'test-account-pw-' + crypto.randomBytes(6).toString('hex')
+const mkUser = (name, email, role) => db.run(
+  "INSERT INTO users (name, email, password_hash, role, status) VALUES (?,?,?,?,'active')",
+  [name, email, hashPassword(PW), role]).lastInsertRowid
+const OWNER_ID = mkUser('Test Account Owner', 'owner.test@example.invalid', 'owner')
+mkUser('Test Account Agent', 'agent.test@example.invalid', 'agent')
+const MARK = 'TestAccountGate' + crypto.randomBytes(4).toString('hex')
+const mkClient = () => db.run("INSERT INTO clients (first_name, last_name, type, status, notes) VALUES (?,?,'buyer',?,?)",
+  [MARK, 'Test Account', 'active', 'untouched']).lastInsertRowid
+const CID = mkClient()
+const clientRow = (id = CID) => db.get('SELECT * FROM clients WHERE id=?', [id])
+
+// ---- app wired like server/index.js ---------------------------------------------------------
+const app = express()
+app.use(cors())
+app.use(express.json())
+app.use(express.urlencoded({ extended: false }))
+app.use('/api/auth', authMod.default)
+app.use(requireAuth)
+app.use('/api/users', usersRouter)
+app.use('/api/clients', clientsRouter)
+app.use('/api/social-media', socialRouter)
+// Routes whose handlers live inside server/index.js (which must never be started) are
+// stood in for at the SAME paths and methods; the gate is what is under test.
+app.get('/api/health', (_req, res) => res.json({ ok: true }))
+app.get('/api/voice/token', (_req, res) => res.json({ voice_token: 'STUB-VOICE-TOKEN' }))
+app.post('/api/voice/setup', (_req, res) => res.json({ setup: 'STUB' }))
+app.post('/api/voice/status', (_req, res) => res.sendStatus(204))   // a Twilio webhook
+app.post('/api/settings/twilio/test-send', requirePermission('settings.edit'), (_req, res) => res.json({ sent: 'STUB' }))
+
+let srv, port
+before(async () => { srv = app.listen(0); await new Promise(r => srv.once('listening', r)); port = srv.address().port })
+after(() => { try { srv.close() } catch {} })
+
+// Raw request: the path goes on the wire exactly as written.
+function raw(method, path, { token, body, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const h = { ...headers }
+    let payload
+    if (body !== undefined) { payload = JSON.stringify(body); h['content-type'] = 'application/json'; h['content-length'] = Buffer.byteLength(payload) }
+    if (token) h['x-auth-token'] = token
+    const req = http.request({ host: '127.0.0.1', port, method, path, headers: h }, (res) => {
+      let data = ''
+      res.setEncoding('utf8'); res.on('data', c => { data += c }); res.on('end', () => resolve({ status: res.statusCode, body: data }))
+    })
+    req.on('error', reject)
+    if (payload) req.write(payload)
+    req.end()
+  })
+}
+// Absolute-form request target (GET http://host/API/clients HTTP/1.1), which some proxies forward.
+function rawLine(line) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect(port, '127.0.0.1', () => s.write(`${line}\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`))
+    let data = ''
+    s.on('data', c => { data += c }); s.on('end', () => resolve(data)); s.on('error', reject)
+  })
+}
+const statusOf = (resp) => Number(String(resp).split(' ')[1])
+
+async function login(email) {
+  const r = await raw('POST', '/api/auth/login', { body: { email, password: PW } })
+  assert.equal(r.status, 200, 'test login must succeed')
+  return JSON.parse(r.body).token
+}
+
+// Every way of spelling "the clients API" that Express routes, or a proxy might normalise to it.
+const CLIENT_LIST_VARIANTS = [
+  '/API/clients', '/Api/clients', '/api/CLIENTS', '/aPi/ClIeNtS',
+  '/api/clients/', '/API/clients/', '/api/clients?limit=5', '/API/clients?limit=5',
+  '/api//clients', '/api/./clients', '/api/../api/clients', '/x/../api/clients',
+  '/%61pi/clients', '/%41PI/clients', '/api%2fclients', '/api/clients%2f',
+  '/api', '/API', '/api/',
+]
+
+test('P0-5: unauthenticated GET of client data is refused on every path variant', async () => {
+  for (const p of CLIENT_LIST_VARIANTS) {
+    const r = await raw('GET', p)
+    assert.equal(r.status, 401, `${p} must be 401 without a token, got ${r.status}`)
+    assert.ok(!r.body.includes(MARK), `${p} leaked client data`)
+  }
+})
+
+test('P0-5: HEAD is gated exactly like GET', async () => {
+  for (const p of ['/API/clients', '/api/clients', '/Api/clients/', `/API/clients/${CID}`]) {
+    const r = await raw('HEAD', p)
+    assert.equal(r.status, 401, `HEAD ${p} must be 401, got ${r.status}`)
+  }
+})
+
+test('P0-5: OPTIONS (CORS preflight) never returns data', async () => {
+  for (const p of ['/API/clients', '/api/clients', `/API/clients/${CID}`]) {
+    const r = await raw('OPTIONS', p, { headers: { origin: 'https://example.invalid', 'access-control-request-method': 'GET' } })
+    assert.ok(r.status === 204 || r.status === 401, `OPTIONS ${p} got ${r.status}`)
+    assert.ok(!r.body.includes(MARK), `OPTIONS ${p} leaked client data`)
+  }
+})
+
+test('P0-5: an absolute-form request line is gated', async () => {
+  for (const p of ['/API/clients', '/api/clients', `/API/clients/${CID}`]) {
+    const resp = await rawLine(`GET http://127.0.0.1:${port}${p} HTTP/1.1`)
+    assert.equal(statusOf(resp), 401, `absolute-form ${p}: ${resp.split('\r\n')[0]}`)
+    assert.ok(!resp.includes(MARK), `absolute-form ${p} leaked client data`)
+  }
+})
+
+test('P0-5: unauthenticated read of one client is refused', async () => {
+  for (const p of [`/API/clients/${CID}`, `/api/Clients/${CID}`, `/api/clients/${CID}/`, `/API/clients/${CID}/timeline`]) {
+    const r = await raw('GET', p)
+    assert.equal(r.status, 401, `${p}: ${r.status}`)
+    assert.ok(!r.body.includes(MARK), `${p} leaked client data`)
+  }
+})
+
+test('P0-5: unauthenticated WRITE is refused and nothing changes', async () => {
+  for (const p of [`/API/clients/${CID}`, `/Api/clients/${CID}/`, `/api/clients/${CID}`]) {
+    const r = await raw('PUT', p, { body: { notes: 'changed by an anonymous caller' } })
+    assert.equal(r.status, 401, `PUT ${p}: ${r.status}`)
+  }
+  const before = db.get('SELECT COUNT(*) n FROM clients').n
+  const r = await raw('POST', '/API/clients', { body: { first_name: 'Test Account', last_name: 'Anonymous' } })
+  assert.equal(r.status, 401, `POST /API/clients: ${r.status}`)
+  assert.equal(db.get('SELECT COUNT(*) n FROM clients').n, before, 'no client may be created anonymously')
+  assert.equal(clientRow().notes, 'untouched')
+})
+
+test('P0-5: unauthenticated DELETE is refused and the record survives', async () => {
+  for (const p of [`/API/clients/${CID}`, `/api/CLIENTS/${CID}/`, `/api/clients/${CID}`]) {
+    const r = await raw('DELETE', p)
+    assert.equal(r.status, 401, `DELETE ${p}: ${r.status}`)
+    assert.ok(clientRow(), `DELETE ${p} removed the client`)
+  }
+})
+
+test('P0-5: unauthenticated EXPORT is refused', async () => {
+  for (const p of ['/API/clients/export', '/api/clients/EXPORT', '/api/clients/export/']) {
+    const r = await raw('POST', p, { body: {} })
+    assert.equal(r.status, 401, `POST ${p}: ${r.status}`)
+    assert.ok(!r.body.includes(MARK), `${p} leaked client data`)
+  }
+})
+
+test('P0-5: a public webhook path does not open OTHER methods on the same path', async () => {
+  // PUT /api/clients/fb-webhook used to be exempt (exact path, any method) and landed on the
+  // authenticated PUT /:id handler. With a crafted key it rewrote EVERY client, anonymously.
+  const victim = mkClient()
+  const massWrite = { "first_name = 'PWNED' WHERE ? IS NOT NULL OR ? IS NOT NULL OR ? IS NOT NULL --": 'x' }
+  for (const p of ['/api/clients/fb-webhook', '/API/clients/fb-webhook']) {
+    const r = await raw('PUT', p, { body: massWrite })
+    assert.equal(r.status, 401, `PUT ${p}: ${r.status}`)
+    const d = await raw('DELETE', p)
+    assert.equal(d.status, 401, `DELETE ${p}: ${d.status}`)
+  }
+  assert.equal(clientRow(victim).first_name, MARK, 'no anonymous mass write')
+  for (const [m, p] of [['PUT', '/api/social-media/queue'], ['DELETE', '/api/social-media/queue'], ['POST', '/api/social-media/img/queue'], ['POST', '/api/social-media/img/unqueue']]) {
+    const r = await raw(m, p, { body: {} })
+    assert.equal(r.status, 401, `${m} ${p}: ${r.status}`)
+  }
+})
+
+test('P0-5: carve-outs from a public prefix cannot be dodged by case or a trailing slash', async () => {
+  // /api/voice/* is public for Twilio EXCEPT the token/setup endpoints a person uses.
+  for (const [m, p] of [['GET', '/api/voice/Token'], ['GET', '/api/voice/token/'], ['GET', '/API/VOICE/TOKEN'], ['GET', '/api/voice/token'],
+    ['POST', '/api/voice/Setup'], ['POST', '/api/voice/setup/']]) {
+    const r = await raw(m, p, { body: m === 'POST' ? {} : undefined })
+    assert.equal(r.status, 401, `${m} ${p}: ${r.status}`)
+    assert.ok(!r.body.includes('STUB'), `${m} ${p} reached the handler`)
+  }
+})
+
+test('public allowlisted routes still work without a token', async () => {
+  for (const p of ['/api/health', '/api/health/', '/API/health']) {
+    const r = await raw('GET', p)
+    assert.equal(r.status, 200, `GET ${p}: ${r.status}`)
+  }
+  assert.equal((await raw('HEAD', '/api/health')).status, 200)
+  // Twilio voice webhook (signature-guarded in production) is reachable.
+  assert.equal((await raw('POST', '/api/voice/status', { body: {} })).status, 204)
+  // Zapier lead intake reaches its handler, which enforces its own shared key (403 = handler, not gate).
+  const fb = await raw('POST', '/api/clients/fb-webhook', { body: {} })
+  assert.equal(fb.status, 403, `fb-webhook should reach its handler: ${fb.status} ${fb.body}`)
+  // Public social images reach the handler (404 = no such file, not 401).
+  assert.equal((await raw('GET', '/api/social-media/img/does-not-exist.png')).status, 404)
+  // n8n queue reaches its handler (which checks its own key).
+  // (its own refusal is a 401 too, so tell them apart by the body)
+  assert.match((await raw('GET', '/api/social-media/queue')).body, /publishing key/)
+  // Login itself is reachable.
+  assert.equal((await raw('POST', '/api/auth/login', { body: { email: 'nobody@example.invalid', password: 'x' } })).status, 401)
+})
+
+test('authenticated requests still work, on any casing Express routes', async () => {
+  const token = await login('owner.test@example.invalid')
+  const own = mkClient()   // its own record, so an earlier test's outcome cannot decide this one
+  for (const p of ['/api/clients', '/API/clients', `/api/clients/${own}`]) {
+    const r = await raw('GET', p, { token })
+    assert.equal(r.status, 200, `GET ${p}: ${r.status}`)
+    assert.ok(r.body.includes(MARK), `${p} should return the client`)
+  }
+  const r = await raw('PUT', `/api/clients/${own}`, { token, body: { notes: 'saved by the owner' } })
+  assert.equal(r.status, 200)
+  assert.match(clientRow(own).notes, /saved by the owner/)
+})
+
+test('P0-7: a validly signed user token WITHOUT a session id (jti) is refused', async () => {
+  const forge = (payload) => {
+    const p = Buffer.from(JSON.stringify({ iat: Date.now(), exp: Date.now() + 3600e3, ...payload })).toString('base64url')
+    return `${p}.${crypto.createHmac('sha256', process.env.TOKEN_SECRET).update(p).digest('base64url')}`
+  }
+  const noJti = forge({ t: 'user', uid: OWNER_ID, role: 'owner' })
+  assert.equal((await raw('GET', '/api/clients', { token: noJti })).status, 401, 'token without jti must be refused')
+  const unknownJti = forge({ t: 'user', uid: OWNER_ID, role: 'owner', jti: crypto.randomBytes(16).toString('hex') })
+  assert.equal((await raw('GET', '/api/clients', { token: unknownJti })).status, 401, 'token for a session that does not exist must be refused')
+  // A real session belonging to ANOTHER user cannot be borrowed.
+  const agentToken = await login('agent.test@example.invalid')
+  const agentJti = JSON.parse(Buffer.from(agentToken.split('.')[0], 'base64url').toString()).jti
+  const borrowed = forge({ t: 'user', uid: OWNER_ID, role: 'owner', jti: agentJti })
+  assert.equal((await raw('GET', '/api/clients', { token: borrowed })).status, 401, "another user's session id must not authenticate the owner")
+  // Garbage and wrong-key tokens.
+  assert.equal((await raw('GET', '/api/clients', { token: 'x.y' })).status, 401)
+  const wrongKey = (() => { const p = Buffer.from(JSON.stringify({ t: 'user', uid: OWNER_ID, exp: Date.now() + 1e6, jti: 'a' })).toString('base64url'); return `${p}.${crypto.createHmac('sha256', 'not-the-key').update(p).digest('base64url')}` })()
+  assert.equal((await raw('GET', '/api/clients', { token: wrongKey })).status, 401)
+})
+
+test('logged-out sessions are refused', async () => {
+  const token = await login('owner.test@example.invalid')
+  assert.equal((await raw('GET', '/api/clients', { token })).status, 200)
+  assert.equal((await raw('POST', '/api/auth/logout', { token })).status, 200)
+  assert.equal((await raw('GET', '/api/clients', { token })).status, 401)
+})
+
+test('admin operations require the right permission', async () => {
+  const agent = await login('agent.test@example.invalid')
+  const owner = await login('owner.test@example.invalid')
+  // Users admin (users.manage): agent refused, owner allowed.
+  assert.equal((await raw('GET', '/api/users', { token: agent })).status, 403)
+  assert.equal((await raw('GET', '/API/users', { token: agent })).status, 403)
+  assert.equal((await raw('POST', '/api/users', { token: agent, body: { name: 'Test Account X', email: 'x.test@example.invalid', role: 'owner', password: 'long-enough-pw' } })).status, 403)
+  assert.equal(db.get("SELECT COUNT(*) n FROM users WHERE email='x.test@example.invalid'").n, 0, 'agent must not create an owner')
+  assert.equal((await raw('GET', '/api/users', { token: owner })).status, 200)
+  // Twilio test-send (settings.edit): unauthenticated 401, agent 403, owner allowed.
+  assert.equal((await raw('POST', '/api/settings/twilio/test-send', { body: { to: '+15555550100' } })).status, 401)
+  assert.equal((await raw('POST', '/API/settings/twilio/test-send', { body: { to: '+15555550100' } })).status, 401)
+  assert.equal((await raw('POST', '/api/settings/twilio/test-send', { token: agent, body: { to: '+15555550100' } })).status, 403)
+  assert.equal((await raw('POST', '/api/settings/twilio/test-send', { token: owner, body: { to: '+15555550100' } })).status, 200)
+})
+
+test('D: the real test-send route in server/index.js is wired with requirePermission(settings.edit)', () => {
+  // index.js cannot be started in a test (it boots the scheduler), so the stand-in above
+  // proves the middleware's behaviour and this proves the real route uses it.
+  const INDEX = readFileSync(new URL('../server/index.js', import.meta.url), 'utf8')
+  // assert.ok, not assert.match: a failing match would dump all of index.js into the output.
+  assert.ok(/app\.post\('\/api\/settings\/twilio\/test-send',\s*requirePermission\('settings\.edit'\),/.test(INDEX), 'test-send must require settings.edit')
+  assert.ok(/import authRouter, \{[^}]*\brequirePermission\b[^}]*\} from '\.\/routes\/auth\.js'/.test(INDEX), 'index.js must import requirePermission')
+})
