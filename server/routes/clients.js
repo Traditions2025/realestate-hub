@@ -185,8 +185,10 @@ router.get('/ids', (req, res) => {
   }
   const { where, params } = buildClientFilter(filterInput)
   // Honor the on-screen sort so "select first N" grabs the SAME top N the user sees.
+  // pageIdsSql is the list's own first pass, so the order (ties included) is identical, and
+  // the communication sorts work here too (they used to fail: "no such column: last_text_in").
   const orderBy = SORT_OPTIONS[req.query.sort] || 'updated_at DESC'
-  const ids = db.all(`SELECT id FROM clients${where} ORDER BY ${orderBy} LIMIT ?`,
+  const ids = db.all(`${pageIdsSql(where, orderBy)} LIMIT ?`,
     [...params, limit]).map(r => r.id)
   res.json({ ids, count: ids.length })
 })
@@ -921,8 +923,9 @@ export const SMART_LIST_SQL = {
       AND clients.id IN (SELECT client_id FROM followup_coverage WHERE coverage_status IN ('unprotected','at_risk')))`,
 }
 
-// Map sort key to SQL ORDER BY
-const SORT_OPTIONS = {
+// Map sort key to SQL ORDER BY. Every entry gets a final `id ASC` tiebreak at query time
+// (totalOrder below) unless it already ends on id.
+export const SORT_OPTIONS = {
   // The only sort with a UNIQUE key, and so the only one that is safe to page through.
   // Every other option ties — thousands of rows share a NULL sierra_update_date — and
   // SQLite orders ties arbitrarily, so paging 5,000 at a time silently skipped and
@@ -1017,21 +1020,56 @@ const SORT_OPTIONS = {
   email_clicks_high: 'COALESCE(email_click_count,0) DESC',
 }
 
-// Correlated per-lead comm-recency columns (opt-in list columns). MAX(occurred_at) of an
-// inbound text, inbound email, and outbound call. communications is indexed on (client_id,
-// occurred_at), so this stays cheap at the clients-page size.
-const COMM_RECENCY_SELECT = `,
-  (SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='text'  AND co.direction='incoming') AS last_text_in,
-  (SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='email' AND co.direction='incoming') AS last_email_in,
-  (SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='email' AND co.direction='outgoing') AS last_email_out,
-  (SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='call'  AND co.direction='outgoing') AS last_call_made,
-  (SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='text') AS last_text_any,
-  (SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='text' AND co.direction='outgoing') AS last_text_out,
-  (SELECT fc.coverage_status FROM followup_coverage fc WHERE fc.client_id=clients.id) AS coverage_status,
-  (SELECT fc.next_action_at FROM followup_coverage fc WHERE fc.client_id=clients.id) AS fc_next_action_at,
-  (SELECT fc.next_action_type FROM followup_coverage fc WHERE fc.client_id=clients.id) AS fc_next_action_type,
-  (SELECT fc.days_since_contact FROM followup_coverage fc WHERE fc.client_id=clients.id) AS fc_days_since_contact,
-  (SELECT fc.last_meaningful_contact_at FROM followup_coverage fc WHERE fc.client_id=clients.id) AS fc_last_meaningful_at`
+// Correlated per-lead comm-recency columns (list columns). MAX(occurred_at) of an inbound
+// text, inbound email, outbound call, etc., plus the follow-up coverage summary.
+//
+// COST (P0-2, 2026-12-02): these used to be computed in the same statement that sorts and
+// pages. SQLite evaluates result columns for every row that enters the ORDER BY sorter, not
+// only the rows it returns, and each MAX() walks that lead's whole message history, so one
+// Clients page load did thousands of lookups for leads nobody would see, with the whole
+// (synchronous) server frozen meanwhile. They are now computed ONLY for the page's own ids
+// (listRowsFor), except a column the chosen sort orders by (pageIdsSql), which has to exist
+// for every candidate row - that is what is being sorted.
+const COMM_RECENCY_COLS = {
+  last_text_in: "(SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='text'  AND co.direction='incoming')",
+  last_email_in: "(SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='email' AND co.direction='incoming')",
+  last_email_out: "(SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='email' AND co.direction='outgoing')",
+  last_call_made: "(SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='call'  AND co.direction='outgoing')",
+  last_text_any: "(SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='text')",
+  last_text_out: "(SELECT MAX(co.occurred_at) FROM communications co WHERE co.client_id=clients.id AND co.channel='text' AND co.direction='outgoing')",
+  coverage_status: '(SELECT fc.coverage_status FROM followup_coverage fc WHERE fc.client_id=clients.id)',
+  fc_next_action_at: '(SELECT fc.next_action_at FROM followup_coverage fc WHERE fc.client_id=clients.id)',
+  fc_next_action_type: '(SELECT fc.next_action_type FROM followup_coverage fc WHERE fc.client_id=clients.id)',
+  fc_days_since_contact: '(SELECT fc.days_since_contact FROM followup_coverage fc WHERE fc.client_id=clients.id)',
+  fc_last_meaningful_at: '(SELECT fc.last_meaningful_contact_at FROM followup_coverage fc WHERE fc.client_id=clients.id)',
+}
+export const COMM_RECENCY_SELECT = Object.entries(COMM_RECENCY_COLS).map(([alias, sql]) => `,\n  ${sql} AS ${alias}`).join('')
+
+// A TOTAL order. Most sorts tie (thousands of NULL sierra_update_date, visits = 0, bulk-stamped
+// updated_at) and SQLite orders ties arbitrarily - with LIMIT/OFFSET not even consistently
+// from one page to the next, which is how paging skipped and repeated leads. id ASC is the
+// order the old single statement gave ties on a full ordering, and with the
+// idx_clients_sierra_upd (DESC) index it costs nothing: the index already yields ties in
+// rowid order. (id DESC would force a sort.)
+function totalOrder(orderBy) {
+  return /\bid (ASC|DESC)$/.test(orderBy) ? orderBy : `${orderBy}, id ASC`
+}
+
+// Pass 1: the ordered ids, carrying only the computed column(s) the ORDER BY names.
+function pageIdsSql(where, orderBy) {
+  const needed = Object.entries(COMM_RECENCY_COLS).filter(([alias]) => new RegExp(`(?<![\\w.])${alias}\\b`).test(orderBy))
+  return `SELECT id${needed.map(([alias, sql]) => `, ${sql} AS ${alias}`).join('')} FROM clients${where} ORDER BY ${totalOrder(orderBy)}`
+}
+
+// Pass 2: full rows + every comm column, for just these ids, returned in the given order.
+// Runs synchronously right after pass 1 on the one shared connection, so nothing can change
+// in between.
+function listRowsFor(ids) {
+  if (!ids.length) return []
+  const rows = db.all(`SELECT *${COMM_RECENCY_SELECT} FROM clients WHERE id IN (${ids.map(() => '?').join(',')})`, ids)
+  const byId = new Map(rows.map(r => [r.id, r]))
+  return ids.map(id => byId.get(id)).filter(Boolean)
+}
 
 router.get('/', (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 100, 5000)
@@ -1042,8 +1080,8 @@ router.get('/', (req, res) => {
   const orderBy = SORT_OPTIONS[sortKey] || SORT_OPTIONS.recent_activity
 
   const total = db.get(`SELECT COUNT(*) as c FROM clients${where}`, params).c
-  const rows = db.all(`SELECT *${COMM_RECENCY_SELECT} FROM clients${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-    [...params, limit, offset])
+  const page = db.all(`${pageIdsSql(where, orderBy)} LIMIT ? OFFSET ?`, [...params, limit, offset])
+  const rows = listRowsFor(page.map(r => r.id))
 
   res.set('X-Total-Count', String(total))
   res.set('X-Page-Limit', String(limit))

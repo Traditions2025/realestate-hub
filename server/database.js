@@ -2286,6 +2286,22 @@ export async function initDb() {
     console.error('[migration] Client columns failed:', e.message)
   }
 
+  // CLIENTS-LIST INDEXES (P0-2, 2026-12-02). These three ALREADY EXIST IN PRODUCTION: commit
+  // 3d7f1dc created them and its revert removed the code but (as a revert does) not the
+  // indexes. Declaring them here makes the code describe the production schema again; on
+  // production they are no-ops. They must come AFTER the column migration above - placed
+  // earlier (as 3d7f1dc did) two of them silently failed on a fresh database, because
+  // last_fub_activity_at did not exist yet.
+  //   idx_clients_sierra_upd: the default sort (recent_activity) becomes an ordered index walk
+  //     that stops at the page size; DESC so ties come out in id order, matching the list's
+  //     `id ASC` tiebreak with no extra sort.
+  // Known cost of idx_clients_status_visit, measured without sqlite_stat1 (production's state):
+  // the planner takes it for ANY `status = ?` filter, so a status tab sorted by anything but
+  // last visit reads its rows in index order instead of one sequential scan.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_fub_activity ON clients(last_fub_activity_at DESC)') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_sierra_upd ON clients(sierra_update_date DESC)') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_status_visit ON clients(status, last_fub_activity_at DESC)') } catch {}
+
   // Migration: add notes_log + completed_at to tasks
   try {
     const taskCols = db.all("PRAGMA table_info(tasks)").map(r => r.name)
