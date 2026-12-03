@@ -1,22 +1,32 @@
-// Storage monitoring (Phase 0, 2026-12-03).
+// Storage monitoring (Phase 0, 2026-12-03; reworked after the independent review).
 //
-// Every 15 minutes: light readings only (statfs of the data disk, sizes of the database,
-// its rollback journal, the backups folder and any staging files). No database scans: the
-// per-table analysis is done on backup copies, never in production. One row per hour is kept in
-// storage_samples, which gives daily and weekly growth and the days left until "critical".
+// Every 15 minutes: light readings only (statfs of the data disk, sizes of the database, its
+// rollback journal, the backups folder and any staging files; the uploads folders at most once
+// an hour). No database scans: the per-table analysis is done on backup copies, never in
+// production. One row per hour is kept in storage_samples, which gives daily and weekly growth
+// and the days left until "critical".
 //
-// Alerts go to Slack (and the admin failures panel for critical), at most one per level per
-// 24 hours, plus one when the level changes or growth is abnormal, and one "back to normal".
+// Alerts go to Slack (critical and undelivered alerts also to the admin failures panel):
+//   - a level is sent when it is first reached, and repeated at most once per 24 hours;
+//   - hysteresis: a level clears only 3 points below its threshold, so usage hovering at the
+//     line (the nightly backup alone moves it by one database copy) cannot flood the channel;
+//   - "back to normal" once, and abnormal growth at most once per 24 hours;
+//   - an alert Slack did not accept is NOT counted as sent: it is retried at the next reading.
 // Thresholds are app settings: storage_warn_pct (70), storage_crit_pct (85),
 // storage_eta_warn_days (14), storage_reserve_floor_mb (1536, see storage-guard.js).
+// Percentages use statfs "available" space, as `df` does for non-root users; the ext4 root
+// reserve counts as used, so this reads a few points higher than `df`'s Use% (review M10).
 import { existsSync, readdirSync, statSync } from 'fs'
 import { join } from 'path'
-import { diskStats, setFloorMb, activeReservations, reservedBytes, floorBytes } from './storage-guard.js'
+import { DB_DIR } from './db-dir.js'
+import { diskStats, setFloorMb, activeReservations, floorBytes } from './storage-guard.js'
 
 const MB = 1024 * 1024
 const DAY = 86400000
+const HYSTERESIS_PTS = 3
 let _latest = null
 let _timer = null
+let _uploads = { at: 0, bytes: 0 }
 let _now = () => Date.now()
 let _post = null   // Slack sender, replaceable in tests
 export function _setClockForTest(fn) { _now = fn || (() => Date.now()) }
@@ -29,8 +39,8 @@ export function ensureStorageTable(db) {
 }
 
 function sizeOf(p) { try { return statSync(p).size } catch { return 0 } }
-// Total size under a folder, depth-limited and entry-capped so a huge tree cannot make a sample slow.
-function treeBytes(dir, depth = 3, cap = { n: 20000 }) {
+// Total size under a folder, depth-limited and entry-capped so a huge tree cannot make a reading slow.
+function treeBytes(dir, depth = 3, cap = { n: 5000 }) {
   let total = 0
   let names = []
   try { names = readdirSync(dir) } catch { return 0 }
@@ -43,7 +53,7 @@ function treeBytes(dir, depth = 3, cap = { n: 20000 }) {
 }
 
 // One reading. Cheap: a statfs and a few directory listings.
-export function sample(dir = process.env.DB_DIR || '.') {
+export function sample(dir = DB_DIR) {
   const disk = diskStats(dir)
   const dbFile = join(dir, 'realestate-hub.db')
   let backups = 0
@@ -51,14 +61,14 @@ export function sample(dir = process.env.DB_DIR || '.') {
   if (existsSync(bdir)) for (const f of readdirSync(bdir)) backups += sizeOf(join(bdir, f))
   let staging = 0
   for (const f of (() => { try { return readdirSync(dir) } catch { return [] } })()) {
-    if (/staging|\.gztmp$|^verify-|\.replaced-|\.broken-/.test(f)) staging += sizeOf(join(dir, f))
+    if (/staging|\.gztmp$|\.partial$|^verify-|\.replaced-|\.broken-|\.corrupt-/.test(f)) staging += sizeOf(join(dir, f))
   }
+  if (_now() - _uploads.at >= 60 * 60000) _uploads = { at: _now(), bytes: treeBytes(join(dir, 'uploads')) + treeBytes(join(dir, 'social-uploads')) }
   const s = {
     at: new Date(_now()).toISOString(),
     total_bytes: disk.totalBytes, free_bytes: disk.freeBytes, used_bytes: disk.usedBytes, used_pct: disk.usedPct,
     db_bytes: sizeOf(dbFile), journal_bytes: sizeOf(dbFile + '-journal') + sizeOf(dbFile + '-wal'),
-    backups_bytes: backups, staging_bytes: staging,
-    uploads_bytes: treeBytes(join(dir, 'uploads')) + treeBytes(join(dir, 'social-uploads')),
+    backups_bytes: backups, staging_bytes: staging, uploads_bytes: _uploads.bytes,
   }
   _latest = s
   return s
@@ -71,32 +81,39 @@ function settings(db) {
   return { warnPct: n('storage_warn_pct', 70), critPct: n('storage_crit_pct', 85), etaWarnDays: n('storage_eta_warn_days', 14), floorMb: floor }
 }
 
+function readState(db) { try { return JSON.parse(db.getSetting('storage_alert_state', '') || '{}') } catch { return {} } }
+
 // Growth from the hourly history: change in used space and per category over ~1 day and ~7 days.
 export function growth(db, s = _latest) {
   if (!s) return null
   const back = (ms) => db.get('SELECT * FROM storage_samples WHERE at <= ? ORDER BY at DESC LIMIT 1', [new Date(_now() - ms).toISOString()])
   const d1 = back(DAY - 30 * 60000), d7 = back(7 * DAY - 60 * 60000)
   const diff = (a, k) => (a ? s[k] - a[k] : null)
-  const perDay7 = d7 ? (s.used_bytes - d7.used_bytes) / Math.max(1, (_now() - Date.parse(d7.at)) / DAY) : null
+  const days7 = d7 ? Math.max(1, (_now() - Date.parse(d7.at)) / DAY) : null
   return {
     day: d1 ? { used: diff(d1, 'used_bytes'), db: diff(d1, 'db_bytes'), backups: diff(d1, 'backups_bytes'), uploads: diff(d1, 'uploads_bytes') } : null,
     week: d7 ? { used: diff(d7, 'used_bytes'), db: diff(d7, 'db_bytes'), backups: diff(d7, 'backups_bytes'), uploads: diff(d7, 'uploads_bytes') } : null,
-    usedPerDay7: perDay7,
-    dbPerDay7: d7 ? (s.db_bytes - d7.db_bytes) / Math.max(1, (_now() - Date.parse(d7.at)) / DAY) : null,
+    usedPerDay7: d7 ? (s.used_bytes - d7.used_bytes) / days7 : null,
+    dbPerDay7: d7 ? (s.db_bytes - d7.db_bytes) / days7 : null,
   }
 }
 
-// ok / warning / critical, plus days until the critical line at the 7-day rate.
-export function assess(db, s = _latest) {
+// ok / warning / critical (with hysteresis from the previous level), plus days until the
+// critical line at the 7-day rate.
+export function assess(db, s = _latest, prevLevel = readState(db).level || 'ok') {
   const cfg = settings(db)
   const g = growth(db, s)
   const critBytes = s.total_bytes * cfg.critPct / 100
   const etaDays = g && g.usedPerDay7 > 0 ? Math.max(0, (critBytes - s.used_bytes) / g.usedPerDay7) : null
-  let level = 'ok'
   const reasons = []
-  if (s.used_pct >= cfg.critPct) { level = 'critical'; reasons.push(`disk ${s.used_pct}% used (critical at ${cfg.critPct}%)`) }
-  else if (s.used_pct >= cfg.warnPct) { level = 'warning'; reasons.push(`disk ${s.used_pct}% used (warning at ${cfg.warnPct}%)`) }
-  if (s.free_bytes < floorBytes() + reservedBytes()) { level = 'critical'; reasons.push(`free space ${Math.round(s.free_bytes / MB)} MB is below the ${cfg.floorMb} MB kept for essential writes`) }
+  let level = 'ok'
+  const critLine = prevLevel === 'critical' ? cfg.critPct - HYSTERESIS_PTS : cfg.critPct
+  const warnLine = prevLevel === 'warning' || prevLevel === 'critical' ? cfg.warnPct - HYSTERESIS_PTS : cfg.warnPct
+  if (s.used_pct >= critLine) { level = 'critical'; reasons.push(`disk ${s.used_pct}% used (critical at ${cfg.critPct}%)`) }
+  else if (s.used_pct >= warnLine) { level = 'warning'; reasons.push(`disk ${s.used_pct}% used (warning at ${cfg.warnPct}%)`) }
+  // Free space below the headroom kept from heavy jobs (not "+ reserved": a running job's
+  // bytes are already out of free space; counting its reservation again was review M3).
+  if (s.free_bytes < floorBytes()) { level = 'critical'; reasons.push(`free space ${Math.round(s.free_bytes / MB)} MB is below the ${cfg.floorMb} MB headroom kept free of heavy jobs`) }
   if (etaDays != null && etaDays <= cfg.etaWarnDays && level === 'ok') { level = 'warning'; reasons.push(`at the 7-day growth rate the disk reaches ${cfg.critPct}% in about ${etaDays.toFixed(1)} days`) }
   // Abnormal: the database grew more in the last day than 3x its 7-day daily average (and > 200 MB).
   const abnormal = !!(g && g.day && g.day.db > 200 * MB && g.dbPerDay7 != null && g.day.db > 3 * Math.max(g.dbPerDay7, 1))
@@ -111,55 +128,62 @@ function topCategory(g) {
   return cats[0] && cats[0][1] > 0 ? `${cats[0][0]} (+${Math.round(cats[0][1] / MB)} MB in ${g.day ? 'the last day' : 'the last week'})` : null
 }
 
-function advice(a, s) {
+function advice(a) {
   if (a.level === 'critical') return 'Act now: check what is growing (backups folder, database), and do not start imports, bulk sends or manual backups. Do NOT delete backups or records without approval; ask Claude to analyse a backup copy.'
   if (a.abnormal) return 'Find what wrote so much today (a campaign send, an import, a sync). Nothing is at risk yet.'
   if (a.level === 'warning') return 'Plan capacity: review backup retention and the storage plan (hub-work/storage/STORAGE-ASSESSMENT.md).'
   return ''
 }
 
-// Decide whether to alert, with flood protection kept in app_settings.storage_alert_state.
+// Decide whether to alert. State in app_settings.storage_alert_state:
+//   { level, sent: { warning, critical, recovered, abnormal } }  (sent = when Slack accepted it)
 export async function evaluateAndAlert(db, s = _latest) {
-  const a = assess(db, s)
-  let st = {}
-  try { st = JSON.parse(db.getSetting('storage_alert_state', '') || '{}') } catch {}
+  const st = readState(db)
+  const prev = st.level || 'ok'
+  const a = assess(db, s, prev)
+  const sent = st.sent || {}
   const now = _now()
   const rank = { ok: 0, warning: 1, critical: 2 }
-  const sinceLast = st.at ? now - Date.parse(st.at) : Infinity
+  const fresh = (k) => sent[k] && now - Date.parse(sent[k]) < DAY
   let send = null
-  if (rank[a.level] > rank[st.level || 'ok']) send = a.level
-  else if (a.level !== 'ok' && a.level === st.level && sinceLast >= DAY) send = a.level
-  else if (a.level === 'ok' && st.level && st.level !== 'ok') send = 'recovered'
-  const abnormalDue = a.abnormal && (!st.abnormalAt || now - Date.parse(st.abnormalAt) >= DAY)
-  if (!send && abnormalDue) send = 'abnormal'
-  if (!send) return { sent: null, ...a }
+  if (a.level !== 'ok' && !fresh(a.level) && (rank[a.level] > rank[prev] || a.level === prev)) send = a.level
+  else if (a.level === 'ok' && prev !== 'ok' && (sent.warning || sent.critical) && !fresh('recovered')) send = 'recovered'
+  if (!send && a.abnormal && !fresh('abnormal')) send = 'abnormal'
 
-  const gb = (b) => (b / 1024 / MB).toFixed(2)
-  const lines = [
-    send === 'recovered' ? ':white_check_mark: *Hub storage back to normal*' : `${send === 'critical' ? ':rotating_light:' : ':warning:'} *Hub storage ${send}*`,
-    `Disk: ${gb(s.used_bytes)} GB used of ${gb(s.total_bytes)} GB (${s.used_pct}%), ${gb(s.free_bytes)} GB free`,
-    `Database ${gb(s.db_bytes)} GB, backups ${gb(s.backups_bytes)} GB${s.staging_bytes ? `, temporary files ${gb(s.staging_bytes)} GB` : ''}`,
-  ]
-  if (a.growth?.usedPerDay7 != null) lines.push(`Growth: ${Math.round(a.growth.usedPerDay7 / MB)} MB/day over 7 days${a.etaDays != null ? `; ~${a.etaDays.toFixed(0)} days until ${a.cfg.critPct}%` : ''}`)
-  const top = topCategory(a.growth); if (top) lines.push(`Biggest change: ${top}`)
-  for (const r of a.reasons) lines.push(`- ${r}`)
-  const adv = advice(a, s); if (adv && send !== 'recovered') lines.push(`Recommended: ${adv}`)
-  const text = lines.join('\n')
-  try {
-    const post = _post || (await import('./slack.js')).postSlack
-    await post(text)
-  } catch (e) { console.error('[storage] Slack alert failed:', e.message) }
-  if (send === 'critical') {
+  // The level is remembered whether or not a message goes out (critical -> warning included, review M4).
+  const next = { level: a.level, sent: { ...sent } }
+  let text = null, delivered = null
+  if (send) {
+    const gb = (b) => (b / 1024 / MB).toFixed(2)
+    const lines = [
+      send === 'recovered' ? ':white_check_mark: *Hub storage back to normal*' : `${send === 'critical' ? ':rotating_light:' : ':warning:'} *Hub storage ${send === 'abnormal' ? 'growing abnormally' : send}*`,
+      `Disk: ${gb(s.used_bytes)} GB used of ${gb(s.total_bytes)} GB (${s.used_pct}%), ${gb(s.free_bytes)} GB free`,
+      `Database ${gb(s.db_bytes)} GB, backups ${gb(s.backups_bytes)} GB${s.staging_bytes ? `, temporary files ${gb(s.staging_bytes)} GB` : ''}`,
+    ]
+    if (a.growth?.usedPerDay7 != null) lines.push(`Growth: ${Math.round(a.growth.usedPerDay7 / MB)} MB/day over 7 days${a.etaDays != null ? `; ~${a.etaDays.toFixed(0)} days until ${a.cfg.critPct}%` : ''}`)
+    const top = topCategory(a.growth); if (top) lines.push(`Biggest change: ${top}`)
+    for (const r of a.reasons) lines.push(`- ${r}`)
+    const adv = advice(a); if (adv && send !== 'recovered') lines.push(`Recommended: ${adv}`)
+    text = lines.join('\n')
+    try {
+      const post = _post || (await import('./slack.js')).postSlack
+      delivered = (await post(text)) === true
+    } catch (e) { delivered = false; console.error('[storage] Slack alert failed:', e.message) }
+    if (delivered) {
+      next.sent[send] = new Date(now).toISOString()
+      if (a.abnormal) next.sent.abnormal = next.sent[send]
+      console.log(`[storage] alert sent (${send}): ${a.reasons.join('; ') || 'back to normal'}`)
+    } else {
+      // Not counted as sent: retried at the next reading. Visible on the admin failures list.
+      console.error(`[storage] alert (${send}) NOT delivered to Slack; will retry`)
+      try { const { recordFailure } = await import('./failures.js'); recordFailure('storage', { ref: 'alert-undelivered', summary: `Storage ${send} alert could not be posted to Slack`, error: a.reasons.join('; ') || send }) } catch {}
+    }
+  }
+  if (a.level === 'critical' && prev !== 'critical') {
     try { const { recordFailure } = await import('./failures.js'); recordFailure('storage', { ref: 'disk', summary: 'Hub disk space is critical', error: a.reasons.join('; ') }) } catch {}
   }
-  const nowIso = new Date(now).toISOString()
-  // A level alert (or recovery) restarts the 24-hour clock for that level; an abnormal-growth
-  // alert only restarts its own clock. Either way, abnormal growth already reported in the
-  // same message is not reported again for 24 hours.
-  const next = send === 'abnormal' ? { ...st, abnormalAt: nowIso } : { level: a.level, at: nowIso, abnormalAt: abnormalDue ? nowIso : st.abnormalAt }
   db.setSetting('storage_alert_state', JSON.stringify(next))
-  console.log(`[storage] alert sent (${send}): ${a.reasons.join('; ') || 'back to normal'}`)
-  return { sent: send, text, ...a }
+  return { sent: delivered ? send : null, attempted: send, delivered, text, ...a }
 }
 
 // Keep one row per hour.
@@ -181,9 +205,8 @@ export async function tick(db, dir) {
 export function storageStatus(db) {
   if (!_latest) { try { sample() } catch { return { error: 'no reading yet' } } }
   const a = assess(db, _latest)
-  let alert = {}; try { alert = JSON.parse(db.getSetting('storage_alert_state', '') || '{}') } catch {}
   return { reading: _latest, level: a.level, reasons: a.reasons, eta_days: a.etaDays, thresholds: a.cfg, growth: a.growth,
-    reservations: activeReservations(), alert_state: alert }
+    reservations: activeReservations(), alert_state: readState(db) }
 }
 
 export function startStorageMonitor(db, everyMs = 15 * 60000) {

@@ -4,7 +4,7 @@
 import { Router } from 'express'
 import db from '../database.js'
 import { requirePermission } from './auth.js'
-import { oauthClient, oauthConfigured, exchangeCode, gdriveStatus, backupDbToGDrive, OAUTH_SCOPE } from '../gdrive-backup.js'
+import { oauthClient, oauthConfigured, exchangeCode, gdriveStatus, backupDbToGDrive, gdriveConnected, OAUTH_SCOPE } from '../gdrive-backup.js'
 
 const router = Router()
 const HUB = () => (process.env.HUB_BASE_URL || 'https://realestate-hub-1rzu.onrender.com').replace(/\/+$/, '')
@@ -38,16 +38,31 @@ router.post('/config', requirePermission('settings.edit'), (req, res) => {
 
 router.get('/status', requirePermission('settings.view'), (_req, res) => res.json({ ...gdriveStatus(), redirect_uri: redirectUri() }))
 router.post('/backup-now', requirePermission('settings.edit'), async (_req, res) => {
-  // Phase 0 (2026-12-03): upload a consistent online snapshot, never the live file. The
-  // snapshot exists only for this upload and is removed afterwards (it is not a kept backup).
-  let snap = null
+  // Phase 0 (2026-12-03, review M2): upload a consistent online snapshot, never the live file.
+  // The snapshot is staged OUTSIDE backups/ (it is not a kept backup and must never be taken
+  // for one), checked first (without replacing the nightly verification record), and always
+  // removed afterwards. Nothing is staged when Drive is not connected.
+  if (!gdriveConnected()) return res.json({ skipped: 'not-connected' })
+  const { DB_DIR } = await import('../db-dir.js')
+  const { join } = await import('path')
+  const { statSync, unlinkSync, existsSync } = await import('fs')
+  const { reserve, release } = await import('../storage-guard.js')
+  const { onlineBackup } = await import('../database.js')
+  const { verifyBackupFile } = await import('../backup.js')
+  const tmp = join(DB_DIR, `drive-staging-manual-${new Date().toISOString().replace(/[:.]/g, '-')}.db`)
+  const live = join(DB_DIR, 'realestate-hub.db')
+  const r = reserve('manual Drive snapshot', Math.ceil((existsSync(live) ? statSync(live).size : 0) * 1.05))
+  if (!r.ok) return res.status(507).json({ error: r.reason })
   try {
-    const { snapshotLiveDb } = await import('../backup.js')
-    snap = await snapshotLiveDb('drive-manual')
-    if (!snap.path) return res.status(507).json({ error: snap.reason || snap.skipped || 'snapshot not created' })
-    res.json(await backupDbToGDrive(snap.path))
+    await onlineBackup(tmp)
+    const v = await verifyBackupFile(tmp, { record: false })
+    if (!v.ok) return res.status(500).json({ error: 'the snapshot did not verify: ' + (v.reason || v.integrity) })
+    res.json(await backupDbToGDrive(tmp))
   } catch (e) { res.status(e.code === 'INSUFFICIENT_SPACE' ? 507 : 500).json({ error: e.message }) }
-  finally { if (snap?.path) { try { (await import('fs')).unlinkSync(snap.path) } catch {} } }
+  finally {
+    for (const f of [tmp, tmp + '-journal']) { try { unlinkSync(f) } catch {} }
+    release(r.token)
+  }
 })
 
 export default router

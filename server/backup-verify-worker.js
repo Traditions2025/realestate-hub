@@ -1,13 +1,14 @@
-// Runs PRAGMA integrity_check on a backup file in a WORKER THREAD (Phase 0, 2026-12-03).
-// integrity_check reads the whole ~1.9 GB file; on the main thread it froze the Hub for the
-// whole check (about 2.5 minutes on Render at boot). Here the main thread stays free; the
-// disk is still read, so this runs only from the nightly job, never from a page request.
-import { parentPort, workerData } from 'worker_threads'
+// Runs PRAGMA integrity_check on a backup file in a SEPARATE PROCESS (Phase 0, 2026-12-03;
+// a process rather than a worker thread after review S5: a timeout must really stop the check,
+// and a crash in it must not take the Hub down). integrity_check reads the whole ~1.9 GB file;
+// on the Hub's main thread it froze everything for the whole check. Started by backup.js with
+// child_process.fork(thisFile, [path]); answers once over IPC and exits.
 import Database from 'better-sqlite3'
 
+const path = process.argv[2]
 let out
 try {
-  const bdb = new Database(workerData.path, { readonly: true, fileMustExist: true })
+  const bdb = new Database(path, { readonly: true, fileMustExist: true })
   try {
     const integ = bdb.prepare('PRAGMA integrity_check').get()
     const integrity = integ ? Object.values(integ)[0] : null
@@ -16,4 +17,5 @@ try {
     out = { integrity, clients }
   } finally { bdb.close() }
 } catch (e) { out = { error: e.message } }
-parentPort.postMessage(out)
+if (process.send) process.send(out, () => process.exit(0))
+else { console.log(JSON.stringify(out)); process.exit(0) }

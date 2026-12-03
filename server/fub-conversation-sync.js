@@ -24,6 +24,7 @@
 import db from './database.js'
 import { PUSH_MARKER } from './fub-comm-push.js'
 import { statfsSync } from 'fs'
+import { reservedBytes } from './storage-guard.js'
 
 export const SOURCES = { note: 'fub_note', call: 'fub_call', text: 'fub_text' }
 
@@ -175,7 +176,9 @@ export function storeRow(row) {
 export function freeGb() {
   try {
     const st = statfsSync(process.env.DB_DIR || '.')
-    return (st.bavail * st.bsize) / 1073741824
+    // Space other jobs have reserved (a backup in progress) is not free for this import
+    // (Phase 0 review S3): both must not count the same free space.
+    return Math.max(0, st.bavail * st.bsize - reservedBytes()) / 1073741824
   } catch { return null }
 }
 

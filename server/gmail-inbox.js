@@ -4,6 +4,7 @@
 // directly so neither inbox has to forward the other's promo/spam. Cursor-based
 // per mailbox so old mail is never re-read. Inert until a mailbox is added.
 import { statfsSync } from 'fs'
+import { reservedBytes } from './storage-guard.js'
 import { ImapFlow } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import db, { getSetting, setSetting } from './database.js'
@@ -735,6 +736,7 @@ export async function importEmailHistoryBulk({
 function freeGbLocal() {
   try {
     const st = statfsSync(process.env.DB_DIR || '.')
-    return (st.bavail * st.bsize) / 1073741824
+    // Space other jobs have reserved is not free for this import (Phase 0 review S3).
+    return Math.max(0, st.bavail * st.bsize - reservedBytes()) / 1073741824
   } catch { return null }
 }

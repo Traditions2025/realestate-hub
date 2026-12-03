@@ -510,7 +510,7 @@ function HealthPanel() {
           <div style={{ fontSize: 14.5, color: 'var(--text-muted)', marginTop: 4 }}>
             {storage.growth?.usedPerDay7 != null ? `Growth ${Math.round(storage.growth.usedPerDay7 / 1048576)} MB/day over 7 days` : 'Growth: collecting history'}
             {storage.eta_days != null ? `; about ${Math.round(storage.eta_days)} days until ${storage.thresholds.critPct}% full` : ''}.
-            {' '}Warning at {storage.thresholds.warnPct}%, critical at {storage.thresholds.critPct}%, {storage.thresholds.floorMb} MB always kept for leads, messages and CRM saves.
+            {' '}Warning at {storage.thresholds.warnPct}%, critical at {storage.thresholds.critPct}%, {storage.thresholds.floorMb} MB headroom kept free of backups and other heavy jobs (helps, not a guarantee).
             {' '}Reading taken {new Date(st.at).toLocaleString()}.
           </div>
           {storage.reasons?.length > 0 && <div style={{ fontSize: 14.5, color: storage.level === 'critical' ? '#ef4444' : '#f59e0b', marginTop: 4 }}>{storage.reasons.join(' · ')}</div>}

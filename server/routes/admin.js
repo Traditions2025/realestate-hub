@@ -880,10 +880,6 @@ router.get('/export/:table', requirePermission('settings.edit'), (req, res) => {
 })
 router.get('/export', requirePermission('settings.view'), (_req, res) => res.json({ tables: Object.keys(EXPORTABLE), note: 'Secrets, auth, and push tables are never exported.' }))
 
-// Disk usage + emergency cleanup (2026-09-21: /data filled up — 200MB DB x
-// 10 pre-boot + 14 daily backups ≈ 5GB — and every write in the Hub started
-// failing: transaction saves 500'd and logins bounced because the session
-// INSERT silently failed).
 // Storage status (Phase 0, 2026-12-03): the last light reading, growth, thresholds, running
 // space reservations and alert state. Reads memory and one small table; no disk scan.
 router.get('/storage', requirePermission('settings.view'), async (_req, res) => {
@@ -891,6 +887,10 @@ router.get('/storage', requirePermission('settings.view'), async (_req, res) => 
   catch (e) { res.status(500).json({ error: e.message }) }
 })
 
+// Disk usage + emergency cleanup (2026-09-21: /data filled up — 200MB DB x
+// 10 pre-boot + 14 daily backups ≈ 5GB — and every write in the Hub started
+// failing: transaction saves 500'd and logins bounced because the session
+// INSERT silently failed).
 router.get('/disk', requirePermission('settings.view'), async (_req, res) => {
   try {
     const fs = await import('fs'); const path = await import('path')

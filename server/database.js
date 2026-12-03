@@ -12,6 +12,7 @@ const __dirname = dirname(__filename)
 const DB_PATH = join(DB_DIR, 'realestate-hub.db')
 
 let db            // sql.js-compatible shim over a live better-sqlite3 connection
+let _prebootProblem = null   // why the startup snapshot was not taken, if it was not (recorded after open)
 let _bulkDepth = 0
 
 // better-sqlite3 is stricter than sql.js about bind params: it rejects undefined
@@ -118,7 +119,8 @@ export async function initDb() {
     if (!existsSync(backupDir)) return null
     try {
       const files = readdirSync(backupDir)
-        .filter(f => f.startsWith('realestate-hub.db.'))
+        // Not a journal, an unfinished copy or a gzip in progress (Phase 0 review B1).
+        .filter(f => f.startsWith('realestate-hub.db.') && !/(-journal|\.gztmp|\.partial)$/.test(f))
         .map(f => {
           const p = join(backupDir, f)
           const s = statSync(p)
@@ -176,11 +178,16 @@ export async function initDb() {
       const { backupDbToDisk, rotateBackups } = await import('./backup.js')
       const snap = backupDbToDisk('pre-boot')
       if (snap.path) {
-        console.log(`[db] pre-boot snapshot saved: ${snap.filename} (${(snap.size/1024).toFixed(0)} KB)`)
+        console.log(`[db] pre-boot snapshot saved: ${snap.filename} (${(snap.size/1024).toFixed(0)} KB)${snap.rolledBackHotJournal ? ' (an interrupted write was rolled back into the snapshot)' : ''}`)
         rotateBackups('pre-boot', 1)   // 1, not 3: a snapshot is ~1.7GB now, not the ~200MB this was sized for
+      } else {
+        // Phase 0 review S8: never silent. Recorded on the failures list once the database is open.
+        console.error(`[db] pre-boot snapshot NOT taken: ${snap.reason || snap.skipped}`)
+        _prebootProblem = snap.reason || snap.skipped
       }
     } catch (e) {
       console.error(`[db] pre-boot snapshot failed: ${e.message}`)
+      _prebootProblem = e.message
     }
 
     try {
@@ -2726,6 +2733,10 @@ export async function initDb() {
     console.error(`[db] ANALYZE failed (queries still work, with guessed plans): ${e.message}`)
   }
 
+  if (_prebootProblem) {
+    import('./failures.js').then(m => m.recordFailure('storage', { ref: 'pre-boot snapshot', summary: 'Startup snapshot was not taken', error: _prebootProblem })).catch(() => {})
+  }
+
   // ---- LAYER 4: post-migration integrity check ----
   // Confirm the DB is still healthy after migrations. If it isn't, log
   // loudly but don't crash — Render's health probe (LAYER 5) will refuse
@@ -2921,19 +2932,33 @@ export function getDbStatus() {
   }
 }
 
-// Richer DB diagnostics for the admin System Health panel (Phase 15 / P0-4):
-// integrity, journal mode, size, migration count, and recent scheduler write errors.
-// Uses PRAGMA quick_check (fast) on the live file; full integrity is checked on backups.
 // Consistent copy of the LIVE database into destPath using SQLite's online backup API
 // (Phase 0, 2026-12-03). better-sqlite3 copies `pagesPerStep` pages per step and returns to
 // the event loop between steps, so the Hub keeps serving during the copy; writes made by this
 // connection while it runs are carried into the copy by SQLite. Used for the nightly backup
 // instead of a plain file copy of a file that is being written.
-export async function onlineBackup(destPath, pagesPerStep = 256) {
+// onStep(ms) gets the time from one progress call to the next, and finally from the last one to
+// completion (the last step includes the final commit and flush of the copy). That is an UPPER
+// BOUND on how long one step held the main thread (it also includes other work that ran in
+// between), which is the safe direction for "the longest pause the copy caused".
+export async function onlineBackup(destPath, pagesPerStep = 256, onStep = null) {
   if (!db || !db._raw) throw new Error('database is not open')
-  return db._raw.backup(destPath, { progress: () => pagesPerStep })
+  let last = null
+  const result = await db._raw.backup(destPath, {
+    progress: () => {
+      const now = Date.now()
+      if (onStep && last != null) onStep(now - last)
+      last = now
+      return pagesPerStep
+    },
+  })
+  if (onStep && last != null) onStep(Date.now() - last)
+  return result
 }
 
+// Richer DB diagnostics for the admin System Health panel (Phase 15 / P0-4): integrity (the
+// result recorded at startup, see below), journal mode, size, migration count, and recent
+// scheduler write errors.
 export function getDbHealth() {
   const status = getDbStatus()
   const out = { ...status, size_mb: Math.round((status.file_size_kb / 1024) * 100) / 100 }
