@@ -30,16 +30,36 @@ router.get('/status-counts', (req, res) => {
 })
 
 // Counts for the Clients page "Smart Lists" tabs (server-computed segments).
+// These are the BADGE NUMBERS beside each smart list: one COUNT(*) over every lead per list
+// (33 of them), and the whole set ran on every mount of the Clients tab before anyone clicked
+// a list. They are counts on a sidebar, not a transaction: a couple of minutes stale is fine,
+// and a list itself is always computed live when opened. So the set is computed once and
+// reused for 2 minutes (re-landed from 3d7f1dc, 2026-12-02). ?timing=1 bypasses the cache so
+// the diagnostic still measures real work.
+const SMART_COUNT_TTL_MS = 2 * 60 * 1000
+let _smartCounts = { at: 0, data: null }
+
 router.get('/smart-lists', (req, res) => {
-  const out = {}
   // ?timing=1 reports how long each count takes. "The page is slow" is not a diagnosis;
   // this says WHICH list is slow, which is the only way to fix the right one.
   const timing = req.query.timing === '1' ? {} : null
+
+  if (!timing && _smartCounts.data && Date.now() - _smartCounts.at < SMART_COUNT_TTL_MS) {
+    res.set('X-Cache', 'hit')
+    res.set('X-Cache-Age-Ms', String(Date.now() - _smartCounts.at))
+    return res.json(_smartCounts.data)
+  }
+
+  const out = {}
   for (const key of Object.keys(SMART_LIST_SQL)) {
     const t0 = Date.now()
     try { out[key] = db.get(`SELECT COUNT(*) n FROM clients WHERE merged_into IS NULL AND ${SMART_LIST_SQL[key]}`).n }
     catch (e) { out[key] = 0 }
     if (timing) timing[key] = Date.now() - t0
+  }
+  if (!timing) {
+    _smartCounts = { at: Date.now(), data: out }
+    res.set('X-Cache', 'miss')
   }
   res.json(timing ? { counts: out, ms: timing,
     total_ms: Object.values(timing).reduce((a, b) => a + b, 0),
