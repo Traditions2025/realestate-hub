@@ -53,6 +53,9 @@ test('no inbox query full-scans communications', async () => {
   const cid = db.run('INSERT INTO clients (first_name, last_name, type, phone) VALUES (?,?,?,?)', ['Plan', 'Test Account', 'buyer', '+13195550190']).lastInsertRowid
   db.run(`INSERT INTO communications (channel, direction, client_id, preview, body, external_id, thread_key, status, conversation_sid, occurred_at)
           VALUES ('text','incoming',?, 'p','b','test_plan_1', ?, 'unread', 'CHtestplan', ?)`, [cid, `c${cid}_text`, new Date().toISOString()])
+  // a group with no participant list that this lead is not matched to, so the sender query runs
+  db.run(`INSERT INTO communications (channel, direction, client_id, from_addr, preview, body, external_id, thread_key, status, conversation_sid, occurred_at)
+          VALUES ('text','incoming',NULL,'+13195550191','p','b','test_plan_2','grp_CHtestplan2','unread','CHtestplan2',?)`, [new Date().toISOString()])
   const paths = ['?folder=inbox', '?folder=inbox&unread=1', '?folder=inbox&channels=text', '?folder=inbox&unread=1&channels=text,email',
     '?folder=sent', '?folder=sent&unread=1', '?folder=closed', '?folder=closed&unread=1',
     '/counts', `/thread/${cid}`, '/unknown-thread?key=u_3195550190', '/group-thread?sid=CHtestplan']
@@ -66,13 +69,25 @@ test('no inbox query full-scans communications', async () => {
   assert.deepEqual(scans, [])
 })
 
-test('group detection on a thread open reads one index entry per group, not every group message', () => {
-  const det = [...seen.keys()].filter(s => /group_meta IS NOT NULL/.test(s) && /conversation_sid > ''/.test(s) && !/LIMIT/.test(s))
-  assert.ok(det.length >= 1, 'the thread route sent the participant-list query')
-  for (const sql of det) assert.match(plan(sql, seen.get(sql)).join(' | '), /COVERING INDEX idx_comm_group_meta/)
+test('group detection on a thread open: distinct groups from the covering index, one seek per group', () => {
+  // Review of df9a8da: no dedicated index (its first build on a production-shaped copy
+  // added an estimated 10-45 s to boot). The existing idx_comm_conversation does it.
+  const det = [...seen.keys()].filter(s => /group_meta IS NOT NULL/.test(s) && /SELECT DISTINCT conversation_sid FROM communications WHERE conversation_sid > ''/.test(s))
+  assert.equal(det.length, 1, 'the thread route sent the participant-list query')
+  const p = plan(det[0], seen.get(det[0])).join(' | ')
+  assert.match(p, /SEARCH communications USING COVERING INDEX idx_comm_conversation \(conversation_sid>\?\)/, p)
+  assert.match(p, /CORRELATED SCALAR SUBQUERY[^|]*\| SEARCH m USING INDEX idx_comm_conversation \(conversation_sid=\?\)/, p)
+  assert.doesNotMatch(p, /idx_comm_group_meta/, p)
   const own = [...seen.keys()].find(s => /DISTINCT conversation_sid/.test(s) && /client_id = \?/.test(s))
   assert.ok(own, 'the own-rows membership query was sent')
   assert.match(plan(own, seen.get(own)).join(' | '), /idx_comm_client \(client_id=\?\)/)
+  const senders = [...seen.keys()].find(s => /SELECT DISTINCT conversation_sid, from_addr FROM communications WHERE conversation_sid IN/.test(s))
+  assert.ok(senders, 'the sender query for groups without a participant list was sent')
+  assert.match(plan(senders, seen.get(senders)).join(' | '), /SEARCH communications USING INDEX idx_comm_conversation \(conversation_sid=\?\)/)
+})
+
+test('the schema does not create idx_comm_group_meta (boot must not build a new index)', () => {
+  assert.equal(db.get("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_comm_group_meta'"), null)
 })
 
 test('the unread counts use the covering (direction, status) index', () => {

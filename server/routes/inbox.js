@@ -72,10 +72,12 @@ function phoneKey(p) {
 // margin also covers any UTC offset a caller of /incoming might send), sort by real time
 // and keep the newest `limit`. Nothing outside that window can be newer than what is
 // inside it, and every read is an index range.
+// A value with no zone ('2026-12-01 15:00:00' or '2026-12-01T15:00:00') is UTC, like
+// every other value in the table. Date.parse alone would read the 'T' form as server-local.
 const occMs = (v) => {
   if (v == null || v === '') return -Infinity
   const s = String(v)
-  const t = Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? s.replace(' ', 'T') + 'Z' : s)
+  const t = Date.parse(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? s.replace(' ', 'T') + 'Z' : s)
   return Number.isNaN(t) ? -Infinity : t
 }
 const byOccurred = (a, b) => (occMs(a.occurred_at) - occMs(b.occurred_at)) || ((a.id || 0) - (b.id || 0))
@@ -546,22 +548,38 @@ router.get('/thread/:clientId', (req, res) => {
     const k = client && client.phone ? phoneKey(client.phone) : null
     // Detection used to read the OLDEST 1000 group rows (SELECT *), so a newer group never
     // appeared on its members' profiles; reading every group row instead cost ~2 ms per
-    // 1,000 rows on every thread open. It now reads two small sets, neither of which grows
-    // with group message history (2026-12-03):
+    // 1,000 rows on every thread open. It now reads (2026-12-03):
     //  1. groups where one of this lead's own rows sits (a group reply matched to them):
     //     idx_comm_client, this lead's rows only;
-    //  2. each group's participant list, which only the send row carries (group_meta):
-    //     the partial index idx_comm_group_meta, one entry per group.
+    //  2. each group once, with its participant list (group_meta, only on the Hub's send
+    //     row): the distinct ids from a covering scan of idx_comm_conversation (index
+    //     only), then one seek per group. No new index: building one on boot added an
+    //     estimated 10-45 s to a production-sized start;
+    //  3. groups with NO participant list (created outside the Hub; their rows come from
+    //     the conversations webhook / healGroupThread, client_id = matchClient's one pick or
+    //     NULL): match this lead's phone against the senders, as before 2026-12-03, so a
+    //     duplicate lead with the same phone, or a lead created after their reply arrived,
+    //     still sees the group. Reads only those groups' rows, by idx_comm_conversation.
     // `conversation_sid > ''`, not IS NOT NULL: without sqlite_stat1 the planner full-scans
     // for IS NOT NULL.
     const mySids = new Set()
     for (const r of db.all("SELECT DISTINCT conversation_sid FROM communications WHERE client_id = ? AND conversation_sid > ''", [cid])) mySids.add(r.conversation_sid)
-    for (const g of db.all("SELECT DISTINCT conversation_sid, group_meta FROM communications WHERE group_meta IS NOT NULL AND conversation_sid > ''")) {
+    const noMeta = []
+    for (const g of db.all(`SELECT s.conversation_sid,
+        (SELECT m.group_meta FROM communications m WHERE m.conversation_sid = s.conversation_sid AND m.group_meta IS NOT NULL LIMIT 1) AS group_meta
+      FROM (SELECT DISTINCT conversation_sid FROM communications WHERE conversation_sid > '') s`)) {
       if (mySids.has(g.conversation_sid)) continue
+      if (!g.group_meta) { noMeta.push(g.conversation_sid); continue }
       try {
         const parts = (JSON.parse(g.group_meta).participants) || []
         if (parts.some(p => (k && phoneKey(p.phone) === k) || Number(p.client_id) === cid)) mySids.add(g.conversation_sid)
       } catch {}
+    }
+    for (let i = 0; k && i < noMeta.length; i += 500) {
+      const chunk = noMeta.slice(i, i + 500)
+      for (const r of db.all(`SELECT DISTINCT conversation_sid, from_addr FROM communications WHERE conversation_sid IN (${chunk.map(() => '?').join(',')}) AND from_addr > ''`, chunk)) {
+        if (phoneKey(r.from_addr) === k) mySids.add(r.conversation_sid)
+      }
     }
     if (mySids.size) {
       // Full rows for this lead's own groups only, the newest 500 of them.
@@ -916,12 +934,18 @@ router.post('/incoming', (req, res) => {
   const externalId = b.external_id || `${channel}_${from}_${b.occurred_at || Date.now()}`
   // Store occurred_at as ISO UTC like every other writer. A caller's string was stored
   // verbatim, and one that does not start with a date sorts above every real message.
-  // A zone-less 'YYYY-MM-DD HH:MM:SS' is read as UTC (SQLite's own format), see occMs.
+  // A zone-less date-time ('2026-12-01 15:00:00' or '2026-12-01T15:00:00') is read as UTC,
+  // see occMs. A number (or a string of digits) is a Unix epoch: seconds below 1e11,
+  // milliseconds above. A value that cannot be read never drops the message: it is
+  // stored at the current time, with a warning that names the field only.
   let occurredAt = nowIso()
   if (b.occurred_at != null && b.occurred_at !== '') {
-    const ms = occMs(b.occurred_at)
-    if (!Number.isFinite(ms)) return res.status(400).json({ error: 'occurred_at is not a valid date' })
-    occurredAt = new Date(ms).toISOString()
+    const v = b.occurred_at
+    let ms = occMs(v)
+    if (typeof v === 'number' || /^\s*\d+(\.\d+)?\s*$/.test(String(v))) { const n = Number(v); ms = n < 1e11 ? n * 1000 : n }
+    const d = new Date(ms)
+    if (Number.isFinite(d.getTime())) occurredAt = d.toISOString()
+    else console.warn('[inbox/incoming] occurred_at is not a readable date; stored with the current time')
   }
 
   if (b.external_id) {

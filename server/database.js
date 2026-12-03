@@ -993,10 +993,6 @@ export async function initDb() {
   // but it makes the sweep's own lookup instant instead of a full table scan every minute.
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_search_pending ON communications(id) WHERE search_text IS NULL') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_conversation ON communications(conversation_sid)') } catch {}
-  // One entry per group text (only the send row carries group_meta, the participant list).
-  // Lets "which groups is this lead in" read one row per group instead of every group
-  // message (routes/inbox.js /thread). 2026-12-03. NEW in production: built once on boot.
-  try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_group_meta ON communications(conversation_sid, group_meta) WHERE group_meta IS NOT NULL') } catch {}
   // Landline / undeliverable SMS: set when a send hard-fails (carrier landline/unknown
   // handset). Automated texts skip these; cleared automatically if the contact ever texts us.
   try { db.run('ALTER TABLE clients ADD COLUMN sms_undeliverable INTEGER DEFAULT 0') } catch {}

@@ -21,6 +21,7 @@ function ctWindow() {
 }
 // Every command-center block is isolated: one failing query never takes the dashboard down.
 const safe = (fn, fallback) => { try { return fn() } catch (e) { console.error('[dashboard]', e.message); return fallback } }
+let schedulingReady = false   // scheduling.js initScheduling() has run in this process (see todays_events)
 
 const router = Router()
 
@@ -152,7 +153,8 @@ router.get('/', (req, res) => {
   // by scheduling.js initScheduling() (idempotent; appointmentScoreboard() below runs it on
   // every load too), so make sure it exists first: a filter on a missing column would throw,
   // and safe() would turn that back into "No appointments scheduled today".
-  safe(() => initScheduling())
+  // Once per process, not on every poll; a failed run is retried on the next request.
+  if (!schedulingReady) safe(() => { initScheduling(); schedulingReady = true })
   stats.todays_events = safe(() => db.all("SELECT * FROM calendar_events WHERE event_date = ? AND COALESCE(appt_status, '') != 'cancelled' ORDER BY COALESCE(start_time, '99:99') ASC", [W.day]), [])
 
   // ---- Internal people are NOT leads: the team's own records (Matt Smith, John, Hunter),
