@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
-import { api, authFetch } from '../api'
-import { LoadErrorBanner } from '../notify'
+import { api, authFetch, isAbortError } from '../api'
+import { usePoller } from '../hooks/usePoller'
+import LoadProblem from '../lib/LoadProblem'
 
 // ============================================================================
 // DASHBOARD — the daily operating command center. Answers, within seconds:
@@ -236,8 +237,8 @@ const ATTN_META = {
 
 export default function Dashboard() {
   const [data, setData] = useState(() => { try { const raw = localStorage.getItem(DASHBOARD_CACHE_KEY); return raw ? JSON.parse(raw) : null } catch { return null } })
-  const [loading, setLoading] = useState(false)
-  const [loadError, setLoadError] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(null)   // the Error from the last failed refresh
   const [refreshing, setRefreshing] = useState(false)
   const [me, setMe] = useState(null)
   const [schedOpen, setSchedOpen] = useState(false)  // Today's Schedule lives minimized at the bottom
@@ -247,16 +248,23 @@ export default function Dashboard() {
   // A shared-team session gets a plain greeting — never a "who is this?" prompt.
   const firstName = (me && !me.team && me.name) ? me.name.split(' ')[0] : ''
 
-  const load = () => {
+  // /api/dashboard is the heaviest endpoint in the app. It refreshes every 60s through the shared
+  // poller: never a second request while one is running, nothing while the tab is hidden, and a
+  // growing gap (to 5 min) while the server is failing. It used to be a bare setInterval that
+  // kept firing on forgotten tabs straight through server restarts.
+  const load = (signal) => {
     setRefreshing(true)
-    api.dashboard().then(d => {
-      setData(d); setLoading(false); setRefreshing(false); setLoadError(false)
+    return api.dashboard({ signal }).then(d => {
+      setData(d); setLoading(false); setRefreshing(false); setLoadError(null)
       try { localStorage.setItem(DASHBOARD_CACHE_KEY, JSON.stringify(d)) } catch {}
-    }).catch(() => { setLoading(false); setRefreshing(false); setLoadError(true) })
+    }, (e) => {
+      if (isAbortError(e)) return            // unmounted: nothing to show
+      setLoading(false); setRefreshing(false); setLoadError(e)
+      throw e                                // tells the poller to back off
+    })
   }
-  useEffect(() => { load() }, [])
   // Communication/attention data refreshes every 60s; heavier blocks ride along (single endpoint).
-  useEffect(() => { const t = setInterval(load, 60_000); return () => clearInterval(t) }, [])
+  const refresh = usePoller(load, { interval: 60_000 })
 
   // ALL hooks must live above the early returns — two useState calls used to sit
   // below them, so the first data render had more hooks than the loading render
@@ -265,7 +273,7 @@ export default function Dashboard() {
   const [mfResult, setMfResult] = useState(null)
 
   if (!data && loading) return <div className="page-loading">Loading dashboard...</div>
-  if (!data) return <div className="page-loading">Failed to load dashboard</div>
+  if (!data) return <div className="page"><LoadProblem error={loadError || new Error('no data')} what="the dashboard" onRetry={refresh} /></div>
 
   const cards = data.cards || {}
   const attention = data.attention || []
@@ -301,7 +309,7 @@ export default function Dashboard() {
       setMfResult(d.ok
         ? `✓ FSBO: ${d.fsbo?.sheet_rows ?? '?'} rows, ${d.fsbo?.created ?? 0} new, ${d.fsbo?.junked_pending ?? 0} junked · Expired: ${d.expired?.sheet_rows ?? '?'} rows, ${d.expired?.created ?? 0} new, ${d.expired?.junked ?? 0} junked`
         : `⚠ ${d.fsbo?.error || d.expired?.error || 'sync failed'}`)
-      load()
+      refresh()
     } catch (e) { setMfResult('⚠ ' + e.message) } finally { setMfBusy(false) }
   }
   const dismissAttention = async (a) => {
@@ -332,7 +340,7 @@ export default function Dashboard() {
   return (
     <div className="page">
       {/* ── Header ─────────────────────────────────────────────── */}
-      {loadError && !data && <LoadErrorBanner what="the dashboard" onRetry={load} />}
+      <LoadProblem error={loadError} what="the dashboard" stale onRetry={refresh} />
       <div className="page-header" style={{ marginBottom: 10 }}>
         <div>
           <h1 style={{ marginBottom: 2 }}>{greeting}{firstName ? `, ${firstName}` : ''} {refreshing && <span style={{ fontSize: 14.5, color: 'var(--text-muted)', fontWeight: 400 }}>· refreshing…</span>}</h1>

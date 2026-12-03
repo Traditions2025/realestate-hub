@@ -1,7 +1,8 @@
 import { notify } from '../notify'
 import React, { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { authFetch } from '../api'
+import { authFetch, isAbortError } from '../api'
+import { usePoller } from '../hooks/usePoller'
 
 const fmtPhone = (p) => { const d = String(p || '').replace(/\D/g, '').slice(-10); return d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : (p || '') }
 const ago = (iso) => { try { const s = Math.max(0, (Date.now() - new Date(String(iso).includes('T') ? iso : iso.replace(' ', 'T') + 'Z')) / 1000); if (s < 3600) return Math.floor(s / 60) + 'm'; if (s < 86400) return Math.floor(s / 3600) + 'h'; return Math.floor(s / 86400) + 'd' } catch { return '' } }
@@ -13,21 +14,23 @@ export default function AiOpportunities() {
   const [filter, setFilter] = useState('all')   // all | mine | unassigned | urgent
   const myAgent = localStorage.getItem('mst_agent') || ''
   const navigate = useNavigate()
-  useEffect(() => {
-    const f = () => authFetch('/api/ai/intelligence').then(r => r.json()).then(d => setIntel(d && !d.error ? d : null)).catch(() => {})
-    f(); const t = setInterval(f, 60000); return () => clearInterval(t)
-  }, [])
-  const load = useCallback(() => {
+  // Both refreshes go through the shared poller: one request at a time, none while the tab is
+  // hidden, backing off while the server fails. (They were bare setIntervals.)
+  usePoller((signal) => authFetch('/api/ai/intelligence', { signal }).then(r => r.json().then(d => {
+    setIntel(d && !d.error ? d : null)
+    if (!r.ok) throw new Error(`API error: ${r.status}`)
+  })), { interval: 60000 })
+  const load = useCallback((signal) => {
     const p = new URLSearchParams({ status: 'open' })
     if (filter === 'mine' && myAgent) p.set('assigned', myAgent)
     else if (filter === 'unassigned') p.set('assigned', 'unassigned')
     else if (filter === 'urgent') p.set('urgency', 'urgent')
-    authFetch('/api/ai/opportunities?' + p).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : [])).catch(() => setRows([]))
+    return authFetch('/api/ai/opportunities?' + p, { signal }).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : []), (e) => { if (!isAbortError(e)) setRows([]); throw e })
   }, [filter, myAgent])
-  useEffect(() => { load() }, [load])
-  useEffect(() => { const t = setInterval(load, 20000); return () => clearInterval(t) }, [load])
+  const refresh = usePoller(load, { interval: 20000, immediate: false })
+  useEffect(() => { refresh() }, [load, refresh])   // on open and whenever the filter changes
 
-  const act = async (id, path) => { await authFetch(`/api/ai/opportunities/${id}/${path}`, { method: 'POST' }).catch(() => {}); load() }
+  const act = async (id, path) => { await authFetch(`/api/ai/opportunities/${id}/${path}`, { method: 'POST' }).catch(() => {}); refresh() }
   const takeover = async (clientId, id) => { await authFetch(`/api/ai/lead/${clientId}/takeover`, { method: 'POST' }).catch(() => {}); await act(id, 'ack') }
   const call = (o) => { if (window.hubCall) window.hubCall(o.phone, o.name); else notify('The Hub phone isn’t connected yet.') }
 
