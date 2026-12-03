@@ -250,3 +250,15 @@ test('the default page is an ordered index walk, with no sort of the whole table
   assert.match(plan, /USING INDEX idx_clients_sierra_upd/, plan)
   assert.doesNotMatch(plan, /TEMP B-TREE/, plan)
 })
+
+test('with idx_clients_status_live_upd: a status tab page and the COUNTs read only that index', () => {
+  const ob = ordered(SORT_OPTIONS.recent_activity)
+  const plan = (sql, p = []) => db.all(`EXPLAIN QUERY PLAN ${sql}`, p).map(r => r.detail).join(' | ')
+  const tab = buildClientFilter({ status: 'new' })
+  const page = plan(`SELECT id FROM clients${tab.where} ORDER BY ${ob} LIMIT 100`, tab.params)
+  assert.match(page, /COVERING INDEX idx_clients_status_live_upd \(status=\? AND merged_into=\?\)/, page)
+  assert.doesNotMatch(page, /TEMP B-TREE/, page)
+  assert.match(plan(`SELECT COUNT(*) c FROM clients${tab.where}`, tab.params), /COVERING INDEX idx_clients_status_live_upd/)
+  const all = buildClientFilter({})
+  assert.match(plan(`SELECT COUNT(*) c FROM clients${all.where}`), /COVERING INDEX idx_clients_status_live_upd/)
+})
