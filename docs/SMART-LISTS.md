@@ -1,6 +1,6 @@
 # Clients smart lists: how each one is built
 
-Written 3 Dec 2026, from the code in Release 1 (commit 1a08b84). Release 1.1 takes the Smart Lists row off the Clients tab. This file keeps a record of what each list was and how it was worked out, so any of them can be brought back.
+Written 3 Dec 2026, from the code in Release 1 (commit 1a08b84). Release 1.1 took the Smart Lists row off the Clients tab; Release 1.2 puts it back, after the real cause of the freeze was found (below). This file records what each list is and exactly how it is worked out.
 
 ## What a smart list is
 
@@ -9,12 +9,25 @@ A smart list is not stored anywhere. It is a saved **rule** (a piece of SQL) in 
 There were three moving parts:
 
 1. **The rules**: `SMART_LIST_SQL` in `server/routes/clients.js`. These are NOT removed. Other parts of the Hub use them: the Dashboard tiles, and automation audiences through `buildClientFilter`.
-2. **The badge numbers**: `GET /api/clients/smart-lists` counted all 33 lists, every time the Clients tab opened (cached for 2 minutes from Release 1). This is what froze the Hub.
+2. **The badge numbers**: `GET /api/clients/smart-lists` counts the lists when the Clients tab opens (cached for 2 minutes from Release 1). Since 3 Dec the 8 lists that read messages show a dot instead of a number; they still open normally when clicked.
 3. **The row of buttons**: the `SMART_LISTS` list in `src/pages/Clients.jsx`, with the label and the hover text of each button. Clicking one asked for the client list with `?smart=<key>`.
 
-## Why they froze the Hub
+## Why they froze the Hub (found 3 Dec, fixed in Release 1.2)
 
-8 of the 33 rules look at each lead's **messages** (the `communications` table, about 1 GB). To count them, the Hub has to read most of that table in random order: about 450,000 page reads for one set of badges. That took 6.5 seconds on a fast local disk; on Render's network disk it is minutes, and while it runs the whole Hub is stuck, because the Hub can only do one database job at a time. That matches the 20 to 24 minute freezes on 3 Dec, each starting right after someone opened the Clients tab.
+8 of the 33 rules look at each lead's **messages** (the `communications` table, about 1 GB). Done the right way, that is a quick jump to each lead's own messages through the index `idx_comm_client`.
+
+The 1 Dec Inbox fix added two indexes (`idx_comm_dir_status`, `idx_comm_dir_time`). Its code was rolled back on 2 Dec, but the indexes stayed in the database. SQLite had never been given statistics about the data, so it guessed, and with those two indexes present it guessed wrong: for every one of ~46,000 leads it walked through all ~9,000 incoming messages. One list then takes many minutes, and the whole Hub waits, because it can do only one database job at a time. That is the 20 to 24 minute freezes of 2 and 3 Dec.
+
+Release 1.2 gives SQLite statistics at every startup (`ANALYZE`, about 0.1 s). Measured on a copy of the 3 Dec backup:
+
+| | Before | With statistics |
+|---|---|---|
+| One message-based list | did not finish in 2 minutes | part of the 1.7 s below |
+| All 33 lists counted | hangs | 1.7 s |
+| Dashboard | 8 to 9 s | 1.8 s |
+| Inbox | 0.08 s | 0.08 s (keeps the 1 Dec speed-up) |
+
+The 8 message-based badges are still not counted on every page open, to keep the Clients tab light; a per-lead message summary can bring their numbers back later at almost no cost.
 
 The other 25 rules only read the leads table and small side tables; they are fast.
 
@@ -479,8 +492,7 @@ In the order they appeared on the Clients tab. Every rule also has "not merged i
        OR (SELECT COUNT(*) FROM fub_activity fa WHERE fa.client_id=clients.id AND fa.occurred_at >= datetime('now','-7 days')) >= 3))
 ```
 
-## How to bring one back
+## Adding or changing a list
 
-- The rules are still in the code, so nothing needs rebuilding. The client list still accepts `?smart=<key>` on `GET /api/clients`.
-- To show the buttons again, restore the `SMART_LISTS` list and the "Smart Lists" row in `src/pages/Clients.jsx` from commit 1a08b84.
-- Bring back the 25 fast ones first. The 8 that read messages should only come back after the message index (`idx_comm_client_chan` on `communications(client_id, channel, direction, occurred_at)`) exists in production, and even then they should be counted in the background, not on every page open.
+- A list is one entry in `SMART_LIST_SQL` (server) plus one in `SMART_LISTS` (the button: label and hover text, in `src/pages/Clients.jsx`).
+- Before shipping a new rule that looks at messages or activity, run it against a copy of the latest backup and check its query plan uses the per-lead index (`idx_comm_client` for messages). A rule that scans a large table once per lead is what froze the Hub.

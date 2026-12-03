@@ -41,7 +41,7 @@ const seeded = seedClientsScale(join(process.env.DB_DIR, 'realestate-hub.db'),
   FULL ? { clients: 46000, comms: 151000, bodyScale: 0.02 } : { clients: 2500, comms: 8250, bodyScale: 0.02 })
 
 const mod = await import('../server/routes/clients.js')
-const { SORT_OPTIONS, COMM_RECENCY_SELECT, SMART_LIST_SQL, buildClientFilter, HEAVY_SMART_LISTS } = mod
+const { SORT_OPTIONS, COMM_RECENCY_SELECT, SMART_LIST_SQL, buildClientFilter } = mod
 const app = express()
 app.use('/api/clients', mod.default)
 const server = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)) })
@@ -205,18 +205,15 @@ test('filters (incl. the communications recency filters): same rows and order as
   assert.ok(nonEmpty >= FILTERS.length * FILTER_SORTS.length - 3 * FILTER_SORTS.length, `filters must actually select leads (${nonEmpty})`)
 })
 
-// The 8 lists that read the messages table are refused by the list routes since Release 1.1
-// (clients-smart-lists-cache.test.mjs covers that), so only the others are compared here.
-const LIGHT_SMART = Object.keys(SMART_LIST_SQL).filter(k => !HEAVY_SMART_LISTS().includes(k))
 test('every smart list: same rows and order as the old statement', async () => {
   let nonEmpty = 0
-  for (const smart of LIGHT_SMART) {
+  for (const smart of Object.keys(SMART_LIST_SQL)) {
     for (const sort of ['recent_activity', 'last_text_recent', 'coverage_risk', 'name_za']) {
       if (await samePageAndOrder({ smart, sort }, `smart=${smart} sort=${sort}`) > 0) nonEmpty++
     }
   }
   // Most lists must select someone, or the comparison proves little.
-  assert.ok(nonEmpty >= 4 * Math.floor(LIGHT_SMART.length * 0.6), `smart lists selecting leads: ${nonEmpty / 4}`)
+  assert.ok(nonEmpty >= 4 * Math.floor(Object.keys(SMART_LIST_SQL).length * 0.6), `smart lists selecting leads: ${nonEmpty / 4}`)
 })
 
 // ---- the performance property itself ----
@@ -245,8 +242,12 @@ test('the statement that sorts and pages never touches communications unless the
   assert.match(paging, /AS last_email_out/)
 })
 
-test('the default page is an ordered index walk, with no sort of the whole table (no sqlite_stat1, as in production)', () => {
-  assert.equal(db.get("SELECT COUNT(*) n FROM sqlite_master WHERE name = 'sqlite_stat1'").n, 0)
+// Since Release 1.2 production HAS statistics (ANALYZE at every boot). On the 3 Dec backup copy,
+// with statistics, the default page is still `SCAN clients USING INDEX idx_clients_sierra_upd`.
+// A 1-row test table with statistics would rightly prefer a sort, so this checks the state the
+// Hub falls back to if ANALYZE ever fails at boot: no statistics, plan still an index walk.
+test('the default page is an ordered index walk, with no sort of the whole table (fallback with no statistics)', () => {
+  db.run('DELETE FROM sqlite_stat1'); db.run('ANALYZE sqlite_schema')   // forget them for this connection
   const { where } = buildClientFilter({})
   const ob = ordered(SORT_OPTIONS.recent_activity)
   const plan = db.all(`EXPLAIN QUERY PLAN SELECT id FROM clients${where} ORDER BY ${ob} LIMIT 100`).map(r => r.detail).join(' | ')

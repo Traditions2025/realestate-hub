@@ -66,20 +66,17 @@ test('the badge counts never read the messages table on a page open (the 20-minu
   for (const k of heavy) assert.ok(k in all.body, `?heavy=1 still counts ${k}`)
 })
 
-test('an old cached Clients page asking for a slow list by name is refused, not run (Release 1.1)', async () => {
-  const seen = []
-  const orig = db.get, origAll = db.all
-  db.get = (sql, p) => { seen.push(sql); return orig(sql, p) }
-  db.all = (sql, p) => { seen.push(sql); return origAll(sql, p) }
-  let slow, slowIds, fast
-  try {
-    slow = await get('/?smart=responded_email')
-    slowIds = await get('/ids?smart=cx_no_response')
-    fast = await get('/?smart=home_value_requested')
-  } finally { db.get = orig; db.all = origAll }
-  assert.equal(slow.status, 409)
-  assert.equal(slowIds.status, 409)
-  assert.equal(seen.filter(q => /communications co/i.test(q)).length, 0, 'no list query may read messages')
-  assert.equal(fast.status, 200, 'the fast lists still answer')
-  assert.ok(Array.isArray(fast.body))
+test('every smart list opens when clicked again, the 8 message-based ones included (Release 1.2)', async () => {
+  for (const k of ['responded_email', 'cx_no_response', 'home_value_requested']) {
+    const r = await get(`/?smart=${k}`)
+    assert.equal(r.status, 200, k)
+    assert.ok(Array.isArray(r.body), k)
+  }
+  assert.equal((await get('/ids?smart=cx_no_response')).status, 200)
+})
+
+test('the database has planner statistics after startup, so per-lead message lookups use idx_comm_client (Release 1.2)', () => {
+  assert.equal(db.get("SELECT COUNT(*) n FROM sqlite_master WHERE name='sqlite_stat1'").n, 1, 'ANALYZE ran in initDb')
+  const idx = db.all("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='communications'").map(r => r.name)
+  for (const n of ['idx_comm_client', 'idx_comm_dir_time', 'idx_comm_dir_status']) assert.ok(idx.includes(n), `${n} is declared, as in production`)
 })

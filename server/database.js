@@ -790,6 +790,13 @@ export async function initDb() {
   `)
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_status ON communications(status, occurred_at DESC)') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_client ON communications(client_id, occurred_at DESC)') } catch {}
+  // These two ALREADY EXIST IN PRODUCTION: the 1 Dec Inbox fix (eb11626) created them and its
+  // revert (640ce17) removed the code but, as a revert does, not the indexes. They make the
+  // Inbox list and counts fast (measured 0.4 s -> 0.08 s), but WITHOUT planner statistics they
+  // also hijack per-lead lookups (see the ANALYZE step at the end of initDb). Declared here so
+  // every database, test ones included, has the same indexes as production.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_dir_time ON communications(direction, occurred_at DESC)') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_dir_status ON communications(direction, status)') } catch {}
   // Communications metadata for the full CRM comms center (2026-08-19). Safe,
   // additive migrations — each is a no-op if the column already exists.
   for (const [col, type] of [
@@ -2678,6 +2685,24 @@ export async function initDb() {
     }
   } catch (e) {
     console.error('[migration] Failed:', e.message)
+  }
+
+  // ---- QUERY PLANNER STATISTICS (Release 1.2, 2026-12-03) ----
+  // Production had never run ANALYZE, so SQLite guessed how selective each index is. After the
+  // 1 Dec Inbox fix left idx_comm_dir_status / idx_comm_dir_time in the database (declared below
+  // the communications table so the code matches it), the guess went wrong for every "this
+  // lead's messages" lookup: instead of idx_comm_client it walked ALL incoming messages once
+  // per lead. That is the 20-minute Clients-tab freeze of 2-3 Dec. Measured on a copy of the
+  // 3 Dec backup: one smart list did not finish in 2 minutes; with these statistics all 33 take
+  // 1.7 s, the Dashboard drops from ~9 s to 1.8 s, and the Inbox keeps its 1 Dec speed-up.
+  // analysis_limit samples ~1,000 rows per index, so this costs ~0.1 s whatever the table size,
+  // and running it on every boot keeps the statistics current. Undo: DELETE FROM sqlite_stat1.
+  try {
+    const t = Date.now()
+    db.exec('PRAGMA analysis_limit = 1000; ANALYZE;')
+    console.log(`[db] planner statistics refreshed in ${Date.now() - t} ms`)
+  } catch (e) {
+    console.error(`[db] ANALYZE failed (queries still work, with guessed plans): ${e.message}`)
   }
 
   // ---- LAYER 4: post-migration integrity check ----
