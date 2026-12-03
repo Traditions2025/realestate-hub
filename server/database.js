@@ -2113,6 +2113,9 @@ export async function initDb() {
   }
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_events_email ON email_events(email_id, event_type)') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_pmid ON email_log(provider_message_id)') } catch {}
+  // Dashboard "sent via Hub / send failures" counts read this instead of the whole email log
+  // (~380 ms each on the backup copy). Release 1.4.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_status ON email_log(status)') } catch {}
   for (const [name, type] of [
     ['last_email_opened_at', 'TEXT'], ['last_email_clicked_at', 'TEXT'],
     ['email_open_count', 'INTEGER DEFAULT 0'], ['email_click_count', 'INTEGER DEFAULT 0'],

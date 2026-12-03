@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import db from '../database.js'
 import { SMART_LIST_SQL } from './clients.js'
+import { commSummaryReady, commTotal } from '../comm-summary.js'
 import { fetchTodaysDeadlines } from '../daily-reminders.js'
 import { appointmentScoreboard } from '../scheduling.js'
 
@@ -66,8 +67,9 @@ router.get('/', (req, res) => {
       listings: db.get("SELECT COUNT(*) as count FROM transactions WHERE type = 'listing' AND property_status NOT IN ('Closed', 'Withdrawn', 'Expired', 'Cancelled')").count,
     },
     comms: {
-      emails_sent: db.get("SELECT COUNT(*) as count FROM communications WHERE channel = 'email' AND direction = 'outgoing'").count,
-      texts_sent: db.get("SELECT COUNT(*) as count FROM communications WHERE channel = 'text' AND direction = 'outgoing'").count,
+      // Running totals (Release 1.4, server/comm-summary.js); the full count until they are filled.
+      emails_sent: commTotal(db, 'email', 'outgoing') ?? db.get("SELECT COUNT(*) as count FROM communications WHERE channel = 'email' AND direction = 'outgoing'").count,
+      texts_sent: commTotal(db, 'text', 'outgoing') ?? db.get("SELECT COUNT(*) as count FROM communications WHERE channel = 'text' AND direction = 'outgoing'").count,
     },
     clients: {
       active_buyers: db.get("SELECT COUNT(*) as count FROM clients WHERE type IN ('buyer', 'both') AND status IN ('active', 'prime')").count,
@@ -172,7 +174,20 @@ router.get('/', (req, res) => {
   }, new Set())
 
   // ---- Need response (count + top rows with evidence) ----
-  const needRowsAll = safe(() => db.all(`
+  // Latest incoming vs latest outgoing text/email per lead. Since Release 1.4 this reads the
+  // per-lead summary (one small row per lead, server/comm-summary.js) once its first fill is
+  // complete: the same two dates without reading every text and email (~420 ms on the backup
+  // copy, several seconds on Render). Before that, the original query below.
+  const needRowsAll = commSummaryReady() ? safe(() => db.all(`
+    SELECT c.id, c.first_name, c.last_name, c.agent_assigned, t.li AS last_inbound_at
+    FROM (SELECT client_id,
+            NULLIF(max(COALESCE(last_text_in, ''), COALESCE(last_email_in, '')), '') li,
+            NULLIF(max(COALESCE(last_text_out, ''), COALESCE(last_email_out, '')), '') lo
+          FROM comm_summary) t
+    JOIN clients c ON c.id = t.client_id
+    WHERE t.li IS NOT NULL AND (t.lo IS NULL OR t.li > t.lo)
+      AND c.merged_into IS NULL AND lower(coalesce(c.status,'')) NOT IN ('junk','donotcontact')
+    ORDER BY t.li DESC`), []) : safe(() => db.all(`
     SELECT c.id, c.first_name, c.last_name, c.agent_assigned, t.li AS last_inbound_at
     FROM (SELECT client_id,
             MAX(CASE WHEN direction='incoming' THEN occurred_at END) li,
@@ -508,8 +523,10 @@ router.get('/', (req, res) => {
 //                    from Gmail, so it is larger and is the right number for "conversations"
 router.get('/totals', (_req, res) => {
   const n = (sql, params = []) => { try { return db.get(sql, params).c } catch { return null } }
+  // Running totals (Release 1.4, server/comm-summary.js) instead of counting every message;
+  // the full count until their first fill is complete.
   const comms = (channel, direction) =>
-    n('SELECT COUNT(*) c FROM communications WHERE channel = ? AND direction = ?', [channel, direction])
+    commTotal(db, channel, direction) ?? n('SELECT COUNT(*) c FROM communications WHERE channel = ? AND direction = ?', [channel, direction])
 
   res.json({
     email: {

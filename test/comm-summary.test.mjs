@@ -120,3 +120,41 @@ test('the recompute waits for the first fill (a recount before it would be count
   cs._setCommSummaryReadyForTest(true)
   assert.equal(cs.recomputeStale(db), 1)
 })
+
+// ---- Release 1.4: running totals by channel and direction ----
+const totalsNow = () => db.all("SELECT channel, direction, n FROM comm_totals WHERE n <> 0 ORDER BY channel, direction")
+const totalsRecount = () => db.all("SELECT COALESCE(channel,'') channel, COALESCE(direction,'') direction, COUNT(*) n FROM communications GROUP BY 1, 2 ORDER BY 1, 2")
+
+test('message totals equal a full recount through new, re-typed and deleted messages', () => {
+  assert.equal(cs.commTotalsReady(), true)
+  assert.deepEqual(totalsNow(), totalsRecount())
+  const id = msg(L.repliedText, 'text', 'incoming', 1)
+  db.run("UPDATE communications SET channel = 'email' WHERE id = ?", [id])
+  db.run("UPDATE communications SET status = 'read' WHERE id = ?", [id])        // not a re-type: no change
+  db.run('DELETE FROM communications WHERE client_id = ?', [L.fsboOld])
+  assert.deepEqual(totalsNow(), totalsRecount())
+  assert.equal(cs.commTotal(db, 'email', 'incoming'), db.get("SELECT COUNT(*) n FROM communications WHERE channel='email' AND direction='incoming'").n)
+})
+
+test('a totals first fill from scratch, with deletes and re-types of not-yet-counted messages mid-fill, ends exact', () => {
+  const target = db.get('SELECT MAX(id) m FROM communications').m
+  db.run('DELETE FROM comm_totals')
+  db.setSetting('comm_totals_target', String(target))
+  db.setSetting('comm_totals_hwm', '0')
+  db.setSetting('comm_totals_ready', '0')
+  cs._setCommTotalsReadyForTest(false)
+  assert.equal(cs.commTotal(db, 'text', 'outgoing'), null, 'not ready: callers fall back to counting')
+  const late = db.all('SELECT id FROM communications ORDER BY id DESC LIMIT 4').map(r => r.id)   // the fill reaches these last
+  let steps = 0
+  while (!cs.fillTotalsStep(db, 2).done) {
+    if (++steps === 1) {
+      db.run('DELETE FROM communications WHERE id = ?', [late[0]])                       // not counted yet
+      db.run("UPDATE communications SET direction = 'outgoing' WHERE id = ?", [late[1]])  // not counted yet
+      db.run('DELETE FROM communications WHERE id = (SELECT MIN(id) FROM communications)')  // already counted
+      msg(L.repliedEmail, 'email', 'outgoing', 0)                                         // new: trigger counts it
+    }
+    assert.ok(steps < 1000)
+  }
+  assert.equal(cs.commTotalsReady(), true)
+  assert.deepEqual(totalsNow(), totalsRecount())
+})

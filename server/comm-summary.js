@@ -21,6 +21,8 @@
 // UNDO: DROP TRIGGER trg_comm_summary_ins; DROP TRIGGER trg_comm_summary_upd;
 //       DROP TRIGGER trg_comm_summary_del; DROP TABLE comm_summary; and delete the three
 //       comm_summary_* rows from app_settings. Nothing else reads or writes this table.
+//       Totals (1.4): DROP TRIGGER trg_comm_totals_ins / _upd / _del; DROP TABLE comm_totals;
+//       delete the comm_totals_* rows from app_settings.
 
 const COLS = `text_in_n, text_out_n, email_in_n, email_out_n,
   last_text_in, last_text_out, last_email_in, last_email_out, last_in_any`
@@ -80,6 +82,52 @@ const SCHEMA = [
    END`,
 ]
 
+// ---- Message totals by channel and direction (Release 1.4) ----
+// The Dashboard shows lifetime counts ("emails sent", "texts received", "calls made"). Counting
+// them meant reading every message (~120-220 ms per count on the backup copy, ~10x on Render).
+// comm_totals keeps one row per (channel, direction) with the running count. Triggers add and
+// subtract as messages are saved, re-typed or deleted. A paced first fill counts the messages
+// that existed when the triggers were created (id <= comm_totals_target); a delete or re-type of
+// a message the fill has not reached yet is left to the fill (the WHEN clauses), so nothing is
+// counted twice or subtracted without having been added.
+// Deliberately NOT an index on (channel, direction, occurred_at): SQLite can use such an index to
+// find "this lead's latest text" by walking back through ALL texts, once per lead, which is the
+// pattern that froze the Hub on 2-3 Dec. A counter table cannot change any query plan.
+const COUNTED = (row) => `(${row}.id > (SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = 'comm_totals_target')
+       OR ${row}.id <= (SELECT CAST(value AS INTEGER) FROM app_settings WHERE key = 'comm_totals_hwm'))`
+const SCHEMA_TOTALS = [
+  `CREATE TABLE IF NOT EXISTS comm_totals (
+    channel TEXT NOT NULL, direction TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (channel, direction)) WITHOUT ROWID`,
+  `CREATE TRIGGER IF NOT EXISTS trg_comm_totals_ins AFTER INSERT ON communications
+   BEGIN
+     INSERT INTO comm_totals (channel, direction, n) VALUES (COALESCE(NEW.channel,''), COALESCE(NEW.direction,''), 1)
+     ON CONFLICT(channel, direction) DO UPDATE SET n = n + 1;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_comm_totals_del AFTER DELETE ON communications
+   WHEN ${COUNTED('OLD')}
+   BEGIN
+     UPDATE comm_totals SET n = n - 1 WHERE channel = COALESCE(OLD.channel,'') AND direction = COALESCE(OLD.direction,'');
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_comm_totals_upd AFTER UPDATE OF channel, direction ON communications
+   WHEN (COALESCE(OLD.channel,'') <> COALESCE(NEW.channel,'') OR COALESCE(OLD.direction,'') <> COALESCE(NEW.direction,''))
+     AND ${COUNTED('OLD')}
+   BEGIN
+     UPDATE comm_totals SET n = n - 1 WHERE channel = COALESCE(OLD.channel,'') AND direction = COALESCE(OLD.direction,'');
+     INSERT INTO comm_totals (channel, direction, n) VALUES (COALESCE(NEW.channel,''), COALESCE(NEW.direction,''), 1)
+     ON CONFLICT(channel, direction) DO UPDATE SET n = n + 1;
+   END`,
+]
+let _totalsReady = false
+export const commTotalsReady = () => _totalsReady
+export const _setCommTotalsReadyForTest = (v) => { _totalsReady = !!v }
+// Lifetime count of messages with this channel and direction, or null until the first fill is done.
+export function commTotal(api, channel, direction) {
+  if (!_totalsReady) return null
+  const r = api.get('SELECT n FROM comm_totals WHERE channel = ? AND direction = ?', [channel, direction])
+  return r ? r.n : 0
+}
+
 let _ready = false
 export const commSummaryReady = () => _ready
 // Tests only: exercise both the message-table and the summary versions of the smart lists.
@@ -100,7 +148,43 @@ export function setupCommSummary(api) {
     console.log(`[comm-summary] created; first fill will cover messages up to id ${maxId}`)
   }
   _ready = api.getSetting('comm_summary_ready') === '1'
-  return { ready: _ready }
+
+  const totalsExisted = !!api.get("SELECT 1 x FROM sqlite_master WHERE type='table' AND name='comm_totals'")
+  for (const sql of SCHEMA_TOTALS) api.run(sql)
+  if (!totalsExisted || api.getSetting('comm_totals_target') == null) {
+    const maxId = api.get('SELECT COALESCE(MAX(id), 0) m FROM communications').m
+    api.run('DELETE FROM comm_totals')
+    api.setSetting('comm_totals_target', String(maxId))
+    api.setSetting('comm_totals_hwm', '0')
+    api.setSetting('comm_totals_ready', maxId ? '0' : '1')
+    console.log(`[comm-summary] totals created; first fill will cover messages up to id ${maxId}`)
+  }
+  _totalsReady = api.getSetting('comm_totals_ready') === '1'
+  return { ready: _ready, totalsReady: _totalsReady }
+}
+
+// One step of the totals' first fill (channel and direction are the 2nd and 3rd columns of a
+// message, before its body, so this reads little). Returns { done, hwm, target }.
+export function fillTotalsStep(api, chunk = 5000) {
+  const target = Number(api.getSetting('comm_totals_target', '0'))
+  const hwm = Number(api.getSetting('comm_totals_hwm', '0'))
+  if (hwm >= target) {
+    if (!_totalsReady) { api.setSetting('comm_totals_ready', '1'); _totalsReady = true; console.log('[comm-summary] totals first fill complete; Dashboard totals now read them') }
+    return { done: true, hwm, target }
+  }
+  const to = Math.min(hwm + chunk, target)
+  api.run('SAVEPOINT comm_totals_fill')
+  try {
+    api.run(`INSERT INTO comm_totals (channel, direction, n)
+      SELECT COALESCE(channel,''), COALESCE(direction,''), COUNT(*) FROM communications WHERE id > ? AND id <= ? GROUP BY 1, 2
+      ON CONFLICT(channel, direction) DO UPDATE SET n = n + excluded.n`, [hwm, to])
+    api.setSetting('comm_totals_hwm', String(to))
+    api.run('RELEASE comm_totals_fill')
+  } catch (e) {
+    try { api.run('ROLLBACK TO comm_totals_fill'); api.run('RELEASE comm_totals_fill') } catch {}
+    throw e
+  }
+  return { done: false, hwm: to, target }
 }
 
 const FILL_CHUNK = 1000       // message ids per step (~7 MB of message rows on average)
@@ -159,6 +243,7 @@ export function startCommSummaryJob(api, everyMs = 3000) {
   let steps = 0
   _timer = setInterval(() => {
     try {
+      if (!_totalsReady) fillTotalsStep(api)
       if (!_ready) {
         const r = fillStep(api)
         if (!r.done && ++steps % 25 === 0) console.log(`[comm-summary] first fill: ${r.hwm} of ${r.target} message ids`)
