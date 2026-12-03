@@ -2,6 +2,38 @@
 import db from './database.js'
 import { stopSequencesForClient, isStopStatus } from './lead-sequences.js'
 import { tidyName, tidyPlace } from './routes/email.js'
+// Every Sierra request has a timeout; only GETs are retried (outbound-fetch.js).
+import { fetchWithTimeout } from './outbound-fetch.js'
+import { recordFailure } from './failures.js'
+
+// One page of leads from a sync, written in ONE short transaction, each lead inside its
+// own savepoint. A lead the database refuses (e.g. a field Sierra sends as an object,
+// which SQLite cannot bind) is rolled back on its own, logged, recorded in failed_jobs
+// as 'sierra_lead:<id>' (admin failures panel), and skipped: the rest of its page, the
+// later pages and the sync's "since" pointer carry on. Without this one such lead
+// failed its whole page, and since the pointer only moves after a clean run, every
+// later run hit the same lead and stopped there. Used by the incremental sync, the
+// Watch sweep and POST /api/sierra/sync-since.
+export function processLeadPage(leads, sierraStatusOverride) {
+  const out = { added: 0, updated: 0, total: 0, skipped: [], ids: [] }
+  db.withTransaction(() => {
+    for (const lead of leads) {
+      let r
+      try { r = db.withTransaction(() => processLead(lead, sierraStatusOverride)) }
+      catch (err) {
+        const id = String(lead?.id ?? 'unknown')
+        out.skipped.push(id)
+        console.error(`[sierra] lead ${id} could not be saved and was skipped: ${err.message}`)
+        recordFailure('sync', { ref: `sierra_lead:${id}`, summary: `Sierra lead ${id} could not be saved by the sync and was skipped`, error: err })
+        continue
+      }
+      if (r === 'added') out.added++
+      else if (r === 'updated') out.updated++
+      if (r) { out.total++; out.ids.push(String(lead.id)) }
+    }
+  })
+  return out
+}
 
 const n = (v) => v === undefined || v === '' ? null : v
 
@@ -344,7 +376,7 @@ function sierraKey() {
 export async function sierraGet(endpoint, params = {}) {
   const url = new URL(`${SIERRA_API_URL}${endpoint}`)
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
-  const resp = await fetch(url.toString(), {
+  const resp = await fetchWithTimeout(url.toString(), {
     headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': sierraKey() }
   })
   if (!resp.ok) {
@@ -359,7 +391,7 @@ export async function sierraGet(endpoint, params = {}) {
 }
 
 export async function sierraPost(endpoint, data) {
-  const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${SIERRA_API_URL}${endpoint}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': sierraKey() },
     body: JSON.stringify(data),
@@ -373,7 +405,7 @@ export async function sierraPost(endpoint, data) {
 }
 
 export async function sierraPut(endpoint, data) {
-  const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${SIERRA_API_URL}${endpoint}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': sierraKey() },
     body: JSON.stringify(data),
@@ -387,7 +419,7 @@ export async function sierraPut(endpoint, data) {
 }
 
 export async function sierraDelete(endpoint) {
-  const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${SIERRA_API_URL}${endpoint}`, {
     method: 'DELETE',
     headers: { 'Sierra-ApiKey': sierraKey() },
   })

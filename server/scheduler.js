@@ -1,6 +1,7 @@
 // Background scheduler - auto-syncs data without user clicks
-import db from './database.js'
-import { processLead, sierraGet } from './sierra-helper.js'
+import db, { withTransaction } from './database.js'
+import { processLeadPage, sierraGet } from './sierra-helper.js'
+import { fetchWithTimeout } from './outbound-fetch.js'
 import { sendDigest, chicagoDateKey } from './transaction-digest.js'
 import { runDailyBackup } from './backup.js'
 import { isUsHoliday } from './holidays.js'
@@ -50,8 +51,15 @@ function toSierraDateMMDDYYYY(input) {
   return `${mm}/${dd}/${yyyy}`
 }
 
+// SQLite datetime('now') format, UTC: "YYYY-MM-DD HH:MM:SS".
+const sqliteUtc = (d) => d.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '')
+
 // Incremental Sierra sync - only leads updated since last sync
 async function syncSierraIncremental() {
+  // The "since" pointer this run will record is when it STARTED, not when it finished:
+  // a lead Sierra updates while the pages are being read must still be inside the next
+  // run's window. (It used to be the finish time, minus a 2-minute overlap.)
+  const startedAt = sqliteUtc(new Date())
   try {
     const last = db.get("SELECT synced_at FROM sierra_sync_log WHERE sync_type = 'incremental' AND (errors IS NULL OR errors = '') ORDER BY synced_at DESC LIMIT 1")
     // Determine "since" — last successful incremental, or last full sync, or 1 day ago
@@ -76,7 +84,7 @@ async function syncSierraIncremental() {
     }
     const sinceFormatted = sinceDate
 
-    let added = 0, updated = 0, total = 0
+    let added = 0, updated = 0, total = 0, skipped = 0
 
     // Two passes: by updateDate (catches edits) AND by creationDate (catches
     // imports/new leads where Sierra preserved the source data's old updateDate).
@@ -90,57 +98,51 @@ async function syncSierraIncremental() {
       { name: 'created', filter: 'leadCreationDateFrom', value: sinceFormattedDateOnly },
     ]
 
-    // ---- BULK MODE (added 2026-07-07) ----
-    // Each processLead() does one upsert = one db.run(). Without bulk mode
-    // every single lead triggers a full ~40 MB saveDb(), so a sync touching
-    // 100 leads froze the event loop for 14-23s (the "saveDb storm"). Bulk
-    // mode defers the disk write so ALL upserts in this sync flush as ONE
-    // atomic save via endBulk(). Safe now that saveDb() is atomic (temp file
-    // + rename) — the exact pairing that was missing on 2026-05-20.
-    // The try/finally guarantees we ALWAYS exit bulk mode; leaving it on
-    // would silently stop the whole app from persisting any writes.
-    db.beginBulk?.()
-    try {
-      for (const pass of passes) {
-        let page = 1
-        let hasMore = true
-        while (hasMore) {
-          const result = await sierraGet('/leads/find', {
-            [pass.filter]: pass.value,
-            includeSavedSearches: 'true',
-            includeTags: 'true',
-            pageSize: 100,
-            pageNumber: page,
-          })
+    // ---- ONE SHORT TRANSACTION PER PAGE (2026-12-02, P0-1) ----
+    // This used to wrap the WHOLE sync (up to 2 x 50 awaited API pages) in one
+    // beginBulk() transaction on the single shared connection. Every unrelated write
+    // made during those awaits - inbound texts and emails included - joined it, and an
+    // instance kill mid-sync rolled all of them back. (The comment here called that
+    // "safe now that saveDb() is atomic"; saveDb() is a no-op, so it was not.)
+    // Now: fetch a page with no transaction open, write that page in one transaction,
+    // commit, then fetch the next. A crash loses at most the page being fetched, and
+    // nothing else. processLead() is idempotent, so a partial sync simply re-runs: the
+    // "since" pointer below is only written once every page has been committed.
+    for (const pass of passes) {
+      let page = 1
+      let hasMore = true
+      while (hasMore) {
+        const result = await sierraGet('/leads/find', {
+          [pass.filter]: pass.value,
+          includeSavedSearches: 'true',
+          includeTags: 'true',
+          pageSize: 100,
+          pageNumber: page,
+        })
 
-          const responseData = result.data || result
-          const leads = responseData.leads || []
-          if (!leads.length) break
+        const responseData = result.data || result
+        const leads = responseData.leads || []
+        if (!Array.isArray(leads)) throw new Error('Sierra /leads/find returned no leads array')
+        if (!leads.length) break
 
-          for (const lead of leads) {
-            const r = processLead(lead)
-            if (r === 'added') added++
-            else if (r === 'updated') updated++
-            if (r) total++
-          }
+        // One transaction for the page, one savepoint per lead: a lead the database
+        // refuses is skipped and recorded, it does not stop the sync (processLeadPage).
+        const p = processLeadPage(leads)
+        added += p.added; updated += p.updated; total += p.total; skipped += p.skipped.length
 
-          const totalPages = responseData.totalPages || 1
-          if (page >= totalPages) hasMore = false
-          else page++
-          if (page > 50) break
-        }
+        const totalPages = responseData.totalPages || 1
+        if (page >= totalPages) hasMore = false
+        else page++
+        if (page > 50) break
       }
-    } finally {
-      db.endBulk?.()  // single atomic save of every lead upserted this sync
     }
 
-    // Advance the "since" pointer. Runs as its own normal atomic save so the
-    // pointer is always persisted independently of the bulk lead batch.
-    db.run('INSERT INTO sierra_sync_log (sync_type, leads_synced, leads_added, leads_updated) VALUES (?,?,?,?)',
-      ['incremental', total, added, updated])
+    // Advance the "since" pointer - only now that every page it covers is committed.
+    db.run('INSERT INTO sierra_sync_log (sync_type, leads_synced, leads_added, leads_updated, synced_at) VALUES (?,?,?,?,?)',
+      ['incremental', total, added, updated, startedAt])
 
     if (total > 0) {
-      console.log(`[scheduler] Sierra incremental: ${total} leads (${added} new, ${updated} updated)`)
+      console.log(`[scheduler] Sierra incremental: ${total} leads (${added} new, ${updated} updated${skipped ? `, ${skipped} skipped - see failed_jobs` : ''})`)
     }
 
     // FSBO master-file refresh — throttled to ~hourly, fully isolated so a sheet/network
@@ -189,7 +191,7 @@ async function syncSierraIncremental() {
       releaseFbAdLeadsFromGeneralAi()
     } catch (e) { console.error('[scheduler] FB release rule error (non-fatal):', e.message) }
 
-    return { success: true, total, added, updated, since: sinceFormatted }
+    return { success: true, total, added, updated, skipped, since: sinceFormatted }
   } catch (err) {
     console.error('[scheduler] Sierra sync error:', err.message)
     db.run('INSERT INTO sierra_sync_log (sync_type, errors) VALUES (?,?)', ['incremental_error', err.message])
@@ -289,7 +291,7 @@ function colorForEventType(type) {
 
 async function syncOneCalendar(url, label) {
   try {
-    const resp = await fetch(url)
+    const resp = await fetchWithTimeout(url)   // bounded: a hung feed can't stall the 5-min tick forever
     if (!resp.ok) throw new Error(`iCal fetch ${resp.status}`)
     const ics = await resp.text()
     const events = parseICal(ics)
@@ -427,23 +429,19 @@ function chicagoNow() {
 // expired/cancelled / FSBO Watch leads land in the Hub. Watch is ~800 leads → cheap.
 async function watchStatusSweep() {
   let page = 1, hasMore = true, added = 0, updated = 0, total = 0
-  db.beginBulk?.()
-  try {
-    while (hasMore) {
-      const result = await sierraGet('/leads/find', { leadStatus: 'Watch', includeSavedSearches: 'true', includeTags: 'true', pageSize: 100, pageNumber: page })
-      const rd = result.data || result
-      const leads = rd.leads || rd.data || []
-      if (!leads.length) break
-      for (const lead of leads) {
-        const r = processLead(lead, 'Watch')
-        if (r === 'added') added++; else if (r === 'updated') updated++
-        if (r) total++
-      }
-      const totalPages = rd.totalPages || 1
-      if (page >= totalPages) hasMore = false; else page++
-      if (page > 60) break
-    }
-  } finally { db.endBulk?.() }
+  // One short transaction per page, never one held across the awaited fetches (P0-1).
+  while (hasMore) {
+    const result = await sierraGet('/leads/find', { leadStatus: 'Watch', includeSavedSearches: 'true', includeTags: 'true', pageSize: 100, pageNumber: page })
+    const rd = result.data || result
+    const leads = rd.leads || rd.data || []
+    if (!Array.isArray(leads)) throw new Error('Sierra /leads/find returned no leads array')
+    if (!leads.length) break
+    const p = processLeadPage(leads, 'Watch')   // per-lead savepoints: a bad lead is skipped + recorded
+    added += p.added; updated += p.updated; total += p.total
+    const totalPages = rd.totalPages || 1
+    if (page >= totalPages) hasMore = false; else page++
+    if (page > 60) break
+  }
   db.run('INSERT INTO sierra_sync_log (sync_type, leads_synced, leads_added, leads_updated) VALUES (?,?,?,?)', ['watch_sweep', total, added, updated])
   console.log(`[scheduler] Watch sweep: ${total} leads (${added} new, ${updated} updated)`)
   return { total, added, updated }
@@ -661,74 +659,229 @@ export { syncGoogleCalendar, runIncrementalNow, runDigestNow, runDailyRemindersN
 // ---------------------------------------------------------------------------
 const isFubWebEvent = (e) => !!(e.pageUrl || e.property || e.propertySearch) || /website|visit|view|propert|search|registration|inquir/i.test(e.type || '')
 
-async function syncFubActivityIncremental() {
+// CHECKPOINTS (P0-1, 2026-12-02; reworked after review 2026-12-03).
+//
+// Each page is written in its own short transaction, never one transaction held across
+// the awaited fetches. The feed is newest-first, so the cursor (fub_last_event_id: every
+// event at or below it is done) may only move once a scan has come all the way down to
+// it; moving it after a partial scan would skip the unread pages below it forever.
+//
+// A scan that stops early (error, restart, request cap) leaves `fub_activity_scan` = a
+// list of DONE SEGMENTS, newest first: [{ high, low, resume }]. Every event id in
+// [low, high] is committed, and `resume` is the link of the last page read for that
+// segment, a page that holds `low` or events above it. Each segment is written in the
+// SAME transaction as the page it covers. The next run reads new events from the top
+// until it reaches the first segment, then jumps to that segment's `resume` link instead
+// of re-reading pages it has done, and so on down to the cursor. So:
+//   - every request is new work (plus the top page and one overlapping page per jump),
+//     and a run makes at most FUB_ACTIVITY_MAX_REQUESTS requests;
+//   - a backlog of any size is worked through FUB_ACTIVITY_MAX_REQUESTS pages per run,
+//     and more than that many pages of new events on top just becomes a new segment;
+//   - a segment without a usable resume link (or in the old {high, low} format) is
+//     dropped, not trusted: its events are simply processed again, which is harmless.
+//
+// A STORED LINK IS NOT TRUSTED (2026-12-03 review: F2a-F2c). FUB's real link format is
+// not known here: a cursor token can expire, an offset shifts when events are deleted
+// above it or can run past FUB's cap. So the page a jump lands on must reach back to the
+// segment's `low` (hold an event >= low): then nothing between `low` and that page can
+// have been skipped. If instead it is empty, lands below `low`, or FUB answers the link
+// with a 4xx, the segment is dropped and the span is re-read in order from the page the
+// scan was on. An empty page is the end of the feed only for the first (top) request;
+// anywhere else it stops the run without moving the cursor.
+//
+// OVERFLOW. If more than FUB_ACTIVITY_MAX_SEGMENTS segments pile up (new events arrive
+// faster than ~60 pages an hour, so runs never get back down to older segments), the
+// oldest are dropped (their events will be re-processed, nothing is skipped) and a
+// 'sync' failure 'fub_activity_overflow' is recorded for the team. The cursor never
+// jumps over unread events.
+//
+// STALL. A run that does not reach the cursor is a stalled run unless it read further
+// down the feed than the run before it (`fub_activity_reached` = lowest event id read)
+// or it spent its whole request budget with no error and no dropped link (busy catching
+// up; if new events outpace it, OVERFLOW reports that). New events read at the top do
+// not count. After FUB_ACTIVITY_STALL_LIMIT stalled runs in a row a 'sync' failure
+// 'fub_activity' is recorded (admin failures panel).
+const FUB_ACTIVITY_MAX_REQUESTS = 60
+const FUB_ACTIVITY_MAX_SEGMENTS = 5
+const FUB_ACTIVITY_STALL_LIMIT = 3
+const FUB_EVENTS_LINK = /^(https:\/\/api\.followupboss\.com\/v1)?\/events\?/
+const FUB_EVENTS_TOP = '/events?limit=100&sort=-created'
+// FUB refusing a stored link (expired token, bad offset). 401/403/408/429 are about the
+// key or the rate, not the link: those stop the run like any other error.
+const isDeadFubLink = (status) => status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status)
+
+// Exported for test/sync-transaction-durability.test.mjs.
+export async function syncFubActivityIncremental() {
   try {
     const { fubGet, fubConfigured } = await import('./fub-helper.js')
     const { getSetting, setSetting } = await import('./database.js')
+    const { recordFailure } = await import('./failures.js')
     if (!fubConfigured()) return
     const cursor = Number(getSetting('fub_last_event_id', 0)) || 0
+    const baseline = !cursor   // first run ever: just set the baseline, backfill handles history
 
-    // Page newest-first until we cross the cursor (or hit a safety page cap).
-    let next = '/events?limit=100&sort=-created'
-    let maxSeen = cursor, processed = 0, updated = 0, stored = 0, pages = 0
-    const seenClient = new Set()
-    const prunePending = new Set()
-    db.beginBulk?.()
+    let segs = []
     try {
-      while (next && pages < 60) {
-        pages++
-        const path = next.startsWith('http') ? next.replace('https://api.followupboss.com/v1', '') : next
-        const data = await fubGet(path)
-        const events = data?.events || []
-        if (!events.length) break
-        let crossed = false
-        for (const e of events) {
-          const eid = Number(e.id) || 0
-          if (eid > maxSeen) maxSeen = eid
-          if (cursor && eid <= cursor) { crossed = true; break }  // reached already-processed territory
-          if (!isFubWebEvent(e)) continue
-          const pid = e.personId || e.person?.id
-          if (!pid) continue
-          const client = db.get('SELECT id, last_fub_activity_at FROM clients WHERE fub_person_id = ?', [pid])
-          if (!client) continue
-          processed++
-          const occurred = e.occurred || e.created
+      const raw = JSON.parse(getSetting('fub_activity_scan', '') || '[]')
+      segs = (Array.isArray(raw) ? raw : [])
+        .map(s => ({ high: Number(s?.high), low: Number(s?.low), resume: s?.resume }))
+        .filter(s => s.low > cursor && s.high >= s.low && typeof s.resume === 'string' && FUB_EVENTS_LINK.test(s.resume))
+        .sort((a, b) => b.high - a.high)
+        .filter((s, i, all) => i === 0 || s.high < all[i - 1].low)   // drop overlaps
+    } catch {}
+    if (baseline) segs = []
 
-          // Cache property-view events in the Hub so Homes They Viewed / the detail
-          // panel read them locally instead of hitting FUB live. Dedup by event id.
-          const prop = e.property
-          if (prop && prop.mlsNumber) {
-            const exists = db.get('SELECT id FROM fub_activity WHERE fub_event_id = ?', [e.id])
-            if (!exists) {
-              db.run(`INSERT INTO fub_activity (fub_event_id, client_id, fub_person_id, type, page_title, page_url, prop_street, prop_city, prop_state, prop_zip, prop_mls, prop_price, occurred_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-                [e.id, client.id, pid, e.type || null, e.pageTitle || null, e.pageUrl || null, prop.street || null, prop.city || null, prop.state || null, prop.code || null, prop.mlsNumber || null, (prop.price != null ? String(prop.price) : null), occurred])
-              prunePending.add(client.id)
-              stored++
+    let link = FUB_EVENTS_TOP
+    let check = null           // set when `link` is not the next link of the page just read: { anchor, jump?, back? }
+    let cur = null             // the done range this run is building, contiguous from where it started
+    let maxSeen = cursor, minRead = null, processed = 0, updated = 0, stored = 0, requests = 0, droppedLinks = 0
+    let complete = false, failure = null
+    const seenClient = new Set()
+    try {
+      while (link && requests < FUB_ACTIVITY_MAX_REQUESTS) {
+        requests++
+        const thisLink = link, thisCheck = check
+        check = null
+        const path = link.startsWith('http') ? link.replace('https://api.followupboss.com/v1', '') : link
+        let data = null, dead = null
+        try {
+          data = await fubGet(path)                     // network: no transaction is open
+        } catch (err) {
+          if (!(thisCheck?.jump && isDeadFubLink(err.status))) throw err
+          dead = err                                    // FUB refuses the stored link
+        }
+        const events = data ? (data.events || []) : []
+        if (!Array.isArray(events)) throw new Error('FUB /events returned no events array')
+        const pageNext = data?._metadata?.nextLink || data?._metadata?.next || null
+        if (thisCheck) {
+          // A stored (or re-fetched) link must land on a page that reaches back to `anchor`;
+          // an empty page, a 4xx or a page wholly below it may have skipped events.
+          const top = events.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0)
+          if (dead || top < thisCheck.anchor) {
+            const why = dead ? dead.message : (events.length ? `landed on event ${top}, below ${thisCheck.anchor}` : 'empty page')
+            if (!thisCheck.jump) throw new Error(`FUB /events re-read no longer reaches event ${thisCheck.anchor} (${why}); stopping so nothing is skipped`)
+            // Drop the segment and re-read its span in order, from the page the scan was on.
+            const { back } = thisCheck
+            droppedLinks++
+            cur = back.cur
+            if (!baseline) withTransaction(() => setSetting('fub_activity_scan', JSON.stringify(cur && FUB_EVENTS_LINK.test(back.link) ? [{ ...cur, resume: back.link }, ...segs] : segs)))
+            console.warn(`[scheduler] FUB activity: stored resume link unusable (${why}); re-reading that range in order`)
+            link = back.link
+            check = cur ? { anchor: cur.low } : null
+            continue
+          }
+        }
+        if (!events.length) {
+          // FUB gave a link to this page, so an empty page is not the end of the feed.
+          if (thisLink === FUB_EVENTS_TOP || baseline) { complete = true; break }
+          throw new Error('FUB /events returned an empty page for a next link; not treating it as the end of the feed')
+        }
+        let crossed = false, jumpTo = null, back = null
+        withTransaction(() => {
+          const prunePending = new Set()
+          for (const e of events) {
+            const eid = Number(e.id) || 0
+            if (eid > maxSeen) maxSeen = eid
+            if (cursor && eid <= cursor) { crossed = true; break }  // reached already-processed territory
+            if (minRead == null || eid < minRead) minRead = eid
+            if (cur && eid >= cur.low && eid <= cur.high) continue  // overlap after a jump: already done
+            // Passed a done segment entirely inside this page: its range joins ours.
+            while (segs.length && eid < segs[0].low) { const s = segs.shift(); cur = { high: Math.max(cur?.high ?? s.high, s.high), low: Math.min(cur?.low ?? s.low, s.low) } }
+            // Reached a done segment: merge it, and jump past it instead of re-reading it.
+            if (segs.length && eid <= segs[0].high) {
+              const s = segs.shift()
+              back = { cur, link: thisLink }        // where to re-read from if the jump fails
+              cur = { high: Math.max(cur?.high ?? s.high, s.high), low: Math.min(cur?.low ?? s.low, s.low) }
+              jumpTo = s.resume
+              break
             }
+            cur = { high: Math.max(cur?.high ?? eid, eid), low: Math.min(cur?.low ?? eid, eid) }
+            if (!isFubWebEvent(e)) continue
+            const pid = e.personId || e.person?.id
+            if (!pid) continue
+            const client = db.get('SELECT id, last_fub_activity_at FROM clients WHERE fub_person_id = ?', [pid])
+            if (!client) continue
+            processed++
+            const occurred = e.occurred || e.created
+
+            // Cache property-view events in the Hub so Homes They Viewed / the detail
+            // panel read them locally instead of hitting FUB live. Dedup by event id.
+            const prop = e.property
+            if (prop && prop.mlsNumber) {
+              const exists = db.get('SELECT id FROM fub_activity WHERE fub_event_id = ?', [e.id])
+              if (!exists) {
+                db.run(`INSERT INTO fub_activity (fub_event_id, client_id, fub_person_id, type, page_title, page_url, prop_street, prop_city, prop_state, prop_zip, prop_mls, prop_price, occurred_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                  [e.id, client.id, pid, e.type || null, e.pageTitle || null, e.pageUrl || null, prop.street || null, prop.city || null, prop.state || null, prop.code || null, prop.mlsNumber || null, (prop.price != null ? String(prop.price) : null), occurred])
+                prunePending.add(client.id)
+                stored++
+              }
+            }
+
+            // newest-first: first time we touch a client this run is their latest visit
+            if (seenClient.has(client.id)) continue
+            seenClient.add(client.id)
+            if (client.last_fub_activity_at && String(client.last_fub_activity_at) >= String(occurred)) continue
+            const detail = prop?.street ? (prop.street + (prop.city ? `, ${prop.city}` : '')) : (e.pageTitle || null)
+            db.run('UPDATE clients SET last_fub_activity_at = ?, last_fub_activity_type = ?, last_fub_activity_detail = ? WHERE id = ?',
+              [occurred, e.type || null, detail, client.id])
+            updated++
           }
 
-          // newest-first: first time we touch a client this run is their latest visit
-          if (seenClient.has(client.id)) continue
-          seenClient.add(client.id)
-          if (client.last_fub_activity_at && String(client.last_fub_activity_at) >= String(occurred)) continue
-          const detail = prop?.street ? (prop.street + (prop.city ? `, ${prop.city}` : '')) : (e.pageTitle || null)
-          db.run('UPDATE clients SET last_fub_activity_at = ?, last_fub_activity_type = ?, last_fub_activity_detail = ? WHERE id = ?',
-            [occurred, e.type || null, detail, client.id])
-          updated++
-        }
-        if (crossed) break
-        next = data?._metadata?.nextLink || data?._metadata?.next || null
-      }
+          // Keep fub_activity lean: retain only the newest 40 rows per client we touched.
+          for (const cid of prunePending) {
+            db.run('DELETE FROM fub_activity WHERE client_id = ? AND id NOT IN (SELECT id FROM fub_activity WHERE client_id = ? ORDER BY occurred_at DESC, id DESC LIMIT 40)', [cid, cid])
+          }
 
-      // Keep fub_activity lean: retain only the newest 40 rows per client we touched.
-      for (const cid of prunePending) {
-        db.run('DELETE FROM fub_activity WHERE client_id = ? AND id NOT IN (SELECT id FROM fub_activity WHERE client_id = ? ORDER BY occurred_at DESC, id DESC LIMIT 40)', [cid, cid])
+          // Checkpoint, in the same transaction as the writes it vouches for.
+          // `resume` is this page's own link (it holds cur.low or events above it), or after
+          // reaching a segment that segment's link, so a later jump can be checked.
+          link = crossed ? null : (jumpTo || pageNext)
+          const resume = jumpTo || thisLink
+          if (!baseline && cur && link && FUB_EVENTS_LINK.test(resume)) {
+            let list = [{ ...cur, resume }, ...segs]
+            if (list.length > FUB_ACTIVITY_MAX_SEGMENTS) {
+              const dropped = list.slice(FUB_ACTIVITY_MAX_SEGMENTS)
+              list = list.slice(0, FUB_ACTIVITY_MAX_SEGMENTS)
+              recordFailure('sync', { ref: 'fub_activity_overflow', summary: 'FUB activity sync is falling behind: new website events arrive faster than it can read them',
+                error: `dropped ${dropped.length} done segment(s) down to event ${dropped[dropped.length - 1].low}; they will be re-read, nothing is skipped` })
+            }
+            setSetting('fub_activity_scan', JSON.stringify(list))
+          }
+        })
+        if (jumpTo) check = { anchor: cur.low, jump: true, back }
+        if (crossed) { complete = true; break }
+        if (!link) complete = true
       }
-    } finally { db.endBulk?.() }
+    } catch (e) { failure = e }
 
-    // First run (no cursor): just set the baseline, backfill handles history.
-    if (maxSeen > cursor) setSetting('fub_last_event_id', String(maxSeen))
-    if (updated || stored) console.log(`[scheduler] FUB activity: ${updated} last-visit updated, ${stored} property views cached (scanned ${pages} pages)`)
+    // Advance the cursor only when the scan reached it (or the end of the feed), so
+    // everything it now covers is committed. First run (no cursor): baseline.
+    if (complete || (baseline && !failure)) {
+      const top = Math.max(maxSeen, cur ? cur.high : 0)
+      withTransaction(() => {
+        if (top > cursor) setSetting('fub_last_event_id', String(top))
+        setSetting('fub_activity_scan', '')
+        setSetting('fub_activity_stalled_runs', '0')
+        setSetting('fub_activity_reached', '')
+      })
+    } else {
+      // See STALL above: new events on top do not count, getting further down does.
+      const reachedBefore = Number(getSetting('fub_activity_reached', '')) || 0
+      const deeper = minRead != null && (!reachedBefore || minRead < reachedBefore)
+      const busy = !failure && !droppedLinks && requests >= FUB_ACTIVITY_MAX_REQUESTS
+      const stalled = (deeper || busy) ? 0 : (Number(getSetting('fub_activity_stalled_runs', 0)) || 0) + 1
+      withTransaction(() => {
+        setSetting('fub_activity_stalled_runs', String(stalled))
+        if (minRead != null) setSetting('fub_activity_reached', String(minRead))
+      })
+      if (stalled >= FUB_ACTIVITY_STALL_LIMIT) {
+        recordFailure('sync', { ref: 'fub_activity', summary: `FUB activity sync has not got closer to its cursor for ${stalled} runs in a row`,
+          error: failure || (droppedLinks ? `dropped ${droppedLinks} unusable resume link(s); the range cannot be re-read down to the cursor in one run` : 'no progress toward the cursor') })
+      }
+      console.warn(`[scheduler] FUB activity: stopped after ${requests} requests without reaching the cursor${failure ? ` (${failure.message})` : ''}; resuming from the checkpoint next run${stalled ? ` (no progress, ${stalled} run(s) in a row)` : ''}`)
+    }
+    if (failure) throw failure
+    if (updated || stored) console.log(`[scheduler] FUB activity: ${updated} last-visit updated, ${stored} property views cached (${requests} requests)`)
   } catch (e) {
     console.error('[scheduler] FUB activity sync error:', e.message)
   }
@@ -740,8 +893,21 @@ async function syncFubActivityIncremental() {
 // (clients.lead_score + A-F grade). Runs weekly; the score only refreshes on
 // Realist's cadence. BACKFILL ONLY (lead_score IS NULL/'') so Sierra-sourced
 // scores stay authoritative and Sierra's hourly sync doesn't thrash against it.
-// Bulk-mode is safe: endBulk() does a single ATOMIC saveDb() at the end.
+// The scan reads every page into memory first; the writes then go in one short
+// transaction with no network inside it.
 // ---------------------------------------------------------------------------
+
+// The two heavy weekly FUB scans (realist score, budget range) only stamp their
+// SUCCESS, at the very end. A run that failed - a 429 three seconds in - left no trace,
+// so with the instance restarting every 15-30 minutes the ~2,600-page budget scan
+// started again ~200 s into EVERY boot (three consecutive boots in the 2026-12-02
+// production log). Each run now stamps its ATTEMPT before it starts, and after a failed
+// (or interrupted) attempt waits this long before trying again.
+const FUB_SCAN_FAILURE_BACKOFF_MS = 12 * 60 * 60 * 1000
+export function fubScanBackingOff(attemptStamp, successStamp, now = Date.now()) {
+  return attemptStamp > successStamp && now - attemptStamp < FUB_SCAN_FAILURE_BACKOFF_MS
+}
+
 function realistGrade(s) {
   if (s >= 800) return 'A+'
   if (s >= 700) return 'A'
@@ -758,6 +924,8 @@ async function syncFubRealistScores() {
     // 6 days so frequent reboots don't hammer FUB's rate limit.
     const lastRun = Number(db.getSetting?.('fub_realist_last_run', 0)) || 0
     if (lastRun && Date.now() - lastRun < 6 * 24 * 60 * 60 * 1000) { console.log('[scheduler] FUB realist-score sync skipped (ran recently)'); return }
+    if (fubScanBackingOff(Number(db.getSetting?.('fub_realist_last_attempt', 0)) || 0, lastRun)) { console.log('[scheduler] FUB realist-score sync skipped (backing off after a failed attempt)'); return }
+    db.setSetting?.('fub_realist_last_attempt', String(Date.now()))
     // Match by EMAIL, not fub_person_id — FUB has duplicate person records and the
     // Realist score often sits on a different duplicate than the one a client is
     // linked to. Email is the dup-proof join. Build email -> client_id for the
@@ -790,16 +958,15 @@ async function syncFubRealistScores() {
       await new Promise(r => setTimeout(r, 80))
     }
     let updated = 0
-    db.beginBulk?.()
-    try {
+    withTransaction(() => {
       for (const [cid, score] of toSet) {
         const info = db.run(
           "UPDATE clients SET lead_score = ?, lead_grade = ? WHERE id = ? AND (lead_score IS NULL OR lead_score = '')",
           [String(score), realistGrade(score), cid])
         updated += info?.changes || 0
       }
-    } finally { db.endBulk?.() }
-    db.setSetting?.('fub_realist_last_run', String(Date.now()))
+      db.setSetting?.('fub_realist_last_run', String(Date.now()))
+    })
     console.log(`[scheduler] FUB realist-score sync: ${emailToClient.size} empty clients, ${updated} backfilled by email`)
   } catch (e) {
     console.error('[scheduler] FUB realist-score sync error:', e.message)
@@ -824,7 +991,7 @@ function trimmedRange(prices) {
   return { lo, hi: hi <= lo ? lo + 5000 : hi }
 }
 
-async function syncFubBudgetRanges() {
+export async function syncFubBudgetRanges() {   // exported for test/sync-transaction-guards.test.mjs
   try {
     const { fubGet, fubConfigured } = await import('./fub-helper.js')
     if (!fubConfigured()) return
@@ -832,6 +999,8 @@ async function syncFubBudgetRanges() {
     // last 6 days so frequent reboots don't hammer FUB's rate limit.
     const last = Number(db.getSetting?.('fub_budget_last_run', 0)) || 0
     if (last && Date.now() - last < 6 * 24 * 60 * 60 * 1000) { console.log('[scheduler] FUB budget-range sync skipped (ran recently)'); return }
+    if (fubScanBackingOff(Number(db.getSetting?.('fub_budget_last_attempt', 0)) || 0, last)) { console.log('[scheduler] FUB budget-range sync skipped (backing off after a failed attempt)'); return }
+    db.setSetting?.('fub_budget_last_attempt', String(Date.now()))
     // Map linked person -> client (indexed; in-memory to avoid per-event queries).
     const personToClient = new Map()
     for (const c of db.all('SELECT id, fub_person_id FROM clients WHERE fub_person_id IS NOT NULL')) personToClient.set(c.fub_person_id, c.id)
@@ -875,8 +1044,7 @@ async function syncFubBudgetRanges() {
       return Object.values(norm).sort((a, b) => b.count - a.count).slice(0, 12).map(x => x.name).join(', ')
     }
     let updated = 0, citiesSet = 0
-    db.beginBulk?.()
-    try {
+    withTransaction(() => {
       for (const [pid, prices] of perPerson) {
         const range = trimmedRange(prices)
         if (!range) continue
@@ -889,8 +1057,8 @@ async function syncFubBudgetRanges() {
         const info = db.run('UPDATE clients SET fub_viewed_cities = ? WHERE fub_person_id = ?', [list, pid])
         citiesSet += info?.changes || 0
       }
-    } finally { db.endBulk?.() }
-    db.setSetting?.('fub_budget_last_run', String(Date.now()))
+      db.setSetting?.('fub_budget_last_run', String(Date.now()))
+    })
     console.log(`[scheduler] FUB budget-range sync: ${perPerson.size} leads priced (${updated} budgets), ${perPersonCity.size} with cities (${citiesSet} set)`)
   } catch (e) {
     console.error('[scheduler] FUB budget-range sync error:', e.message)
