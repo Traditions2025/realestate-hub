@@ -147,7 +147,10 @@ export function ensureOwnerSeed() {
   try {
     if ((db.get('SELECT COUNT(*) n FROM users')?.n || 0) > 0) return
     const email = (process.env.OWNER_EMAIL || 'mattsmithremax@gmail.com').trim()
-    const pw = process.env.OWNER_PASSWORD || process.env.TEAM_PASSWORD || 'mattsmithteam2026'
+    // No default password (P0-7, 2026-12-02): the old literal was committed to git and printed in
+    // HUB-ROADMAP-AUDIT.md. Without one, seed nothing rather than an owner anyone could log into.
+    const pw = process.env.OWNER_PASSWORD || process.env.TEAM_PASSWORD
+    if (!pw) { console.error('[users] no users exist and OWNER_PASSWORD is not set: not seeding an owner. Set OWNER_EMAIL + OWNER_PASSWORD and restart.'); return }
     const hash = hashPassword(pw)
     db.run('INSERT INTO users (name, email, password_hash, role, status, password_changed_at) VALUES (?,?,?,?,?,datetime(\'now\'))',
       ['Matt Smith Team (Owner)', email, hash, 'owner', 'active'])

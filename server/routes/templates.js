@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import db from '../database.js'
+import { pickWritable, setClause, rejectUnknownFields } from '../writable-fields.js'
 import { fubGet, fubConfigured } from '../fub-helper.js'
 import { fillTemplate } from './email.js'
 import { readdirSync, existsSync } from 'fs'
@@ -180,16 +181,14 @@ router.post('/', (req, res) => {
 })
 
 router.put('/:id', (req, res) => {
-  const b = req.body || {}
   const id = Number(req.params.id)
-  const fields = { ...b }
-  delete fields.id
-  delete fields.created_at
+  const { fields, rejected } = pickWritable('templates', req.body)   // body keys become SQL column names (P0-6)
+  if (rejected.length) return rejectUnknownFields(res, 'PUT /api/templates/:id', rejected)
   fields.updated_at = new Date().toISOString()
   if ('is_html' in fields) fields.is_html = fields.is_html ? 1 : 0
   const keys = Object.keys(fields)
   if (!keys.length) return res.json({ success: true })
-  const sets = keys.map(k => `${k} = ?`).join(', ')
+  const sets = setClause('templates', keys)
   db.run(`UPDATE templates SET ${sets} WHERE id = ?`, [...keys.map(k => n(fields[k])), id])
   logActivity('updated', id, `Updated template`)
   res.json({ success: true })

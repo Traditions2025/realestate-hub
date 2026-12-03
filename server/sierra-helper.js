@@ -334,14 +334,18 @@ export function processLead(lead, sierraStatusOverride) {
   }
 }
 
-const SIERRA_API_KEY = process.env.SIERRA_API_KEY || 'b97e3302-1985-46a4-9032-cb92e5cb3dd8'
+const SIERRA_API_KEY = process.env.SIERRA_API_KEY || (console.error('[sierra] SIERRA_API_KEY is not set: Sierra will refuse every API call until it is configured'), '') // no committed fallback (P0-7)
 const SIERRA_API_URL = 'https://api.sierrainteractivedev.com'
+function sierraKey() {
+  if (!SIERRA_API_KEY) throw Object.assign(new Error('SIERRA_API_KEY is not set; Sierra call skipped'), { status: 0 })
+  return SIERRA_API_KEY
+}
 
 export async function sierraGet(endpoint, params = {}) {
   const url = new URL(`${SIERRA_API_URL}${endpoint}`)
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
   const resp = await fetch(url.toString(), {
-    headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': SIERRA_API_KEY }
+    headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': sierraKey() }
   })
   if (!resp.ok) {
     let bodyText = ''
@@ -357,7 +361,7 @@ export async function sierraGet(endpoint, params = {}) {
 export async function sierraPost(endpoint, data) {
   const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': SIERRA_API_KEY },
+    headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': sierraKey() },
     body: JSON.stringify(data),
   })
   if (!resp.ok) {
@@ -371,7 +375,7 @@ export async function sierraPost(endpoint, data) {
 export async function sierraPut(endpoint, data) {
   const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': SIERRA_API_KEY },
+    headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': sierraKey() },
     body: JSON.stringify(data),
   })
   if (!resp.ok) {
@@ -385,7 +389,7 @@ export async function sierraPut(endpoint, data) {
 export async function sierraDelete(endpoint) {
   const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
     method: 'DELETE',
-    headers: { 'Sierra-ApiKey': SIERRA_API_KEY },
+    headers: { 'Sierra-ApiKey': sierraKey() },
   })
   if (!resp.ok) throw new Error(`Sierra API ${resp.status}: ${resp.statusText}`)
   return resp.text()

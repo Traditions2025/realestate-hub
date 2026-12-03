@@ -221,7 +221,8 @@ router.get('/ids', (req, res) => {
   // Honor the on-screen sort so "select first N" grabs the SAME top N the user sees.
   // pageIdsSql is the list's own first pass, so the order (ties included) is identical, and
   // the communication sorts work here too (they used to fail: "no such column: last_text_in").
-  const orderBy = SORT_OPTIONS[req.query.sort] || 'updated_at DESC'
+  // Object.hasOwn: a sort name like `constructor` must not reach the SQL (security release).
+  const orderBy = (Object.hasOwn(SORT_OPTIONS, req.query.sort) && SORT_OPTIONS[req.query.sort]) || 'updated_at DESC'
   const ids = db.all(`${pageIdsSql(where, orderBy)} LIMIT ?`,
     [...params, limit]).map(r => r.id)
   res.json({ ids, count: ids.length })
@@ -1160,7 +1161,7 @@ router.get('/', (req, res) => {
   const { where, params } = buildClientFilter(req.query)
 
   const sortKey = req.query.sort || 'recent_activity'
-  const orderBy = SORT_OPTIONS[sortKey] || SORT_OPTIONS.recent_activity
+  const orderBy = (Object.hasOwn(SORT_OPTIONS, sortKey) && SORT_OPTIONS[sortKey]) || SORT_OPTIONS.recent_activity
 
   const total = db.get(`SELECT COUNT(*) as c FROM clients${where}`, params).c
   const page = db.all(`${pageIdsSql(where, orderBy)} LIMIT ? OFFSET ?`, [...params, limit, offset])
@@ -1606,7 +1607,7 @@ router.post('/export', (req, res) => {
     }
   } else {
     const { where, params } = buildClientFilter(req.body || {})
-    const orderBy = SORT_OPTIONS[req.body?.sort] || SORT_OPTIONS.recent_activity
+    const orderBy = (Object.hasOwn(SORT_OPTIONS, req.body?.sort) && SORT_OPTIONS[req.body?.sort]) || SORT_OPTIONS.recent_activity
     rows = db.all(`SELECT * FROM clients${where} ORDER BY ${orderBy} LIMIT 100000`, params)
   }
   const stamp = new Date().toISOString().slice(0, 10)
@@ -1783,7 +1784,20 @@ router.post('/fb-webhook', async (req, res) => {
   res.json({ success: true, client_id: r2.client_id, matched_existing: r2.matched_existing })
 })
 router.put('/:id', async (req, res) => {
-  const fields = req.body
+  // Body keys become column names below, so only allowlisted ones get through (P0-6).
+  // Imported here rather than at the top so this fix stays inside the PUT handler.
+  const { pickWritable, setClause, rejectUnknownFields } = await import('../writable-fields.js')
+  const { fields, rejected } = pickWritable('clients', req.body)
+  if (rejected.length) return rejectUnknownFields(res, 'PUT /api/clients/:id', rejected)
+  // Clearing a STOP opt-out re-opens texting to that person, which is an A2P/TCPA decision,
+  // so it needs settings.edit (owner/admin). Setting the flag stays open to everyone, and a
+  // replaced phone number still clears it automatically below. (Security review F3, 2026-12-03.)
+  if ('hub_text_opt_out' in fields && !Number(fields.hub_text_opt_out)) {
+    const { can } = await import('../auth/rbac.js')
+    if (!req.user || !can(req.user.role, 'settings.edit')) {
+      return res.status(403).json({ error: 'Only an admin can clear a text opt-out.' })
+    }
+  }
   // A full address pasted into the Address field auto-splits into city/state/zip
   // (only filling those when the request didn't set them itself) and fixes casing.
   if (typeof fields.address === 'string' && fields.address.trim()) {
@@ -1846,7 +1860,7 @@ router.put('/:id', async (req, res) => {
   }
   fields.updated_at = new Date().toISOString()
   const keys = Object.keys(fields)
-  const sets = keys.map(k => `${k} = ?`).join(', ')
+  const sets = setClause('clients', keys)
   const values = [...keys.map(k => n(fields[k])), Number(req.params.id)]
 
   db.run(`UPDATE clients SET ${sets} WHERE id = ?`, values)

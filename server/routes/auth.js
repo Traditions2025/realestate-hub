@@ -8,12 +8,17 @@ const esc = (s) => String(s == null ? '' : s).replace(/[<>&]/g, c => ({ '<': '&l
 
 const router = Router()
 
-// SECRET stays consistent across restarts when set via env var
-const TOKEN_SECRET = process.env.TOKEN_SECRET || 'mst-hub-default-secret-change-me-in-prod'
+// Session-token signing key. NO FALLBACK (P0-7, 2026-12-02): the old default literal was
+// committed to git, so anyone holding the repo could mint an owner session wherever the env
+// var was missing. Unset = fail closed: no token is issued (login answers 503) and none is
+// accepted, while the process stays up so webhooks and the health probe keep working.
+const TOKEN_SECRET = process.env.TOKEN_SECRET || ''
+if (!TOKEN_SECRET) console.error('[auth] TOKEN_SECRET is not set: sign-in is disabled and no session token is accepted until it is configured.')
 const TOKEN_EXPIRY_DAYS = 30
 
 // Sign a token from an arbitrary payload: base64url(payload).signature
 function signToken(payload) {
+  if (!TOKEN_SECRET) throw new Error('TOKEN_SECRET is not configured')
   const body = { iat: Date.now(), exp: Date.now() + TOKEN_EXPIRY_DAYS * 24 * 60 * 60 * 1000, ...payload }
   const payloadB64 = Buffer.from(JSON.stringify(body)).toString('base64url')
   const signature = crypto.createHmac('sha256', TOKEN_SECRET).update(payloadB64).digest('base64url')
@@ -33,12 +38,13 @@ function generateUserToken(user, req) {
 
 // Decode + verify a token. Returns the payload object, or null if invalid/expired.
 function decodeToken(token) {
-  if (!token || typeof token !== 'string') return null
+  if (!TOKEN_SECRET || !token || typeof token !== 'string') return null
   const parts = token.split('.')
   if (parts.length !== 2) return null
   const [payloadB64, signature] = parts
   const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(payloadB64).digest('base64url')
-  if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null
+  const sigBuf = Buffer.from(signature), expBuf = Buffer.from(expected)
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null
   try {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString())
     if (!payload.exp || payload.exp < Date.now()) return null
@@ -52,12 +58,17 @@ export function verifyToken(token) { return !!principalFor(decodeToken(token)) }
 // Resolve the principal for a decoded token: legacy team → owner; user → the DB row.
 function principalFor(payload) {
   if (!payload) return null
-  if (payload.t === 'user' && payload.uid) {
-    const sess = payload.jti ? db.get('SELECT id, revoked_at, expires_at FROM user_sessions WHERE id=?', [payload.jti]) : null
-    if (payload.jti && (!sess || sess.revoked_at)) return null   // logged out / revoked
+  // A user token must name a live session that belongs to that user (P0-7, 2026-12-02). Before
+  // this, a signed token WITHOUT a jti skipped the session check entirely, so anyone holding
+  // the signing key could mint a permanent, unrevocable owner token. Every token this code has
+  // ever issued carries a jti (since 523b714, the commit that introduced user tokens), so no
+  // legitimately issued session is affected.
+  if (payload.t === 'user' && payload.uid && payload.jti) {
+    const sess = db.get('SELECT id, user_id, revoked_at, expires_at FROM user_sessions WHERE id=?', [payload.jti])
+    if (!sess || sess.revoked_at || Number(sess.user_id) !== Number(payload.uid)) return null   // unknown / logged out / revoked / not theirs
     const u = db.get('SELECT id, name, email, role, status FROM users WHERE id=?', [payload.uid])
     if (!u || u.status !== 'active') return null
-    try { if (payload.jti) db.run('UPDATE user_sessions SET last_seen_at=datetime(\'now\') WHERE id=?', [payload.jti]) } catch {}
+    try { db.run('UPDATE user_sessions SET last_seen_at=datetime(\'now\') WHERE id=?', [payload.jti]) } catch {}
     return { id: u.id, name: u.name, email: u.email, role: u.role, jti: payload.jti }
   }
   // Legacy shared-login tokens are DEAD (retired 2026-09-04): they were stateless,
@@ -69,6 +80,7 @@ function principalFor(payload) {
 // Short-lived, single-purpose token for password reset (distinct type so it can never
 // authenticate a session — principalFor() rejects t !== 'team'|'user').
 function signResetToken(uid) {
+  if (!TOKEN_SECRET) throw new Error('TOKEN_SECRET is not configured')
   const body = { t: 'reset', uid, iat: Date.now(), exp: Date.now() + 60 * 60 * 1000 } // 1 hour
   const p = Buffer.from(JSON.stringify(body)).toString('base64url')
   return `${p}.${crypto.createHmac('sha256', TOKEN_SECRET).update(p).digest('base64url')}`
@@ -78,6 +90,7 @@ function signResetToken(uid) {
 // legacy shared team password. Both issue a 30-day token.
 router.post('/login', (req, res) => {
   const { username, email, password } = req.body || {}
+  if (!TOKEN_SECRET) return res.status(503).json({ success: false, error: 'Sign-in is unavailable: the server is missing its TOKEN_SECRET configuration.' })
   // A per-user identifier can be a username OR an email.
   const ident = String(username || email || '').trim()
   if (ident) {
@@ -160,31 +173,85 @@ router.post('/reset-password', (req, res) => {
   res.json({ success: true })
 })
 
-// Middleware. Attaches req.user (principal). Legacy shared token → owner principal.
+// ---------------------------------------------------------------------------------------
+// PUBLIC (no-token) ROUTES. Everything else under /api requires a session: DENY BY DEFAULT.
+//
+// P0-5 (2026-12-02): the old gate asked "does the path start with '/api/'?" case-SENSITIVELY,
+// while Express routes case-INSENSITIVELY, so GET /API/clients reached the clients router
+// with no token. Its exemptions were method-agnostic exact strings, so PUT /api/clients/
+// fb-webhook landed on the authenticated PUT /:id handler, and /api/voice/Token or
+// /api/voice/token/ dodged the "except /api/voice/token" carve-out.
+//
+// The gate now evaluates the SAME path Express routes on (req.path: the raw, undecoded
+// pathname), with the same slack Express allows (case-insensitive, one optional trailing
+// slash). As defence in depth against a proxy that decodes or normalises before forwarding,
+// it also evaluates a decoded, dot-resolved, slash-collapsed form: a request is public only
+// if BOTH forms are on this list, and protected if EITHER form is under /api.
+//
+// Each entry is [methods, path]; methods are the ones the real handler is registered for
+// (HEAD is routed as GET). Transcribed from the previous gate; the only narrowing is where
+// the old exemption was itself a bypass (method-agnostic paths; the /api/voice/ prefix, now
+// the exact Twilio callback URLs the code hands Twilio - every /api/voice route that exists
+// except token/setup/backfill-call-clients, which were already excluded).
+// /api/auth/* is not listed: authRouter mounts BEFORE this gate and checks tokens itself.
+// Booking pages and /uploads are served before this gate too (server/index.js).
+const PUBLIC_ROUTES = [
+  [['GET'], '/api/db-status'],                     // public diagnostics
+  [['GET'], '/api/health'],                        // Render health probe — must be unauth
+  [['POST'], '/api/sierra/webhook'],               // Sierra calls this
+  [['POST'], '/api/clients/fb-webhook'],           // Zapier Facebook Lead Ads intake (checks its own shared key)
+  [['POST'], '/api/inbox/parse-inbound'],          // SendGrid Inbound Parse posts here (no token)
+  [['POST'], '/api/email/events'],                 // SendGrid Event Webhook (signature-verified when key configured)
+  [['POST'], '/api/inbox/twilio-inbound'],         // Twilio posts incoming texts here (no token)
+  [['POST'], '/api/inbox/twilio-status'],          // Twilio posts delivery status here (no token)
+  [['POST'], '/api/inbox/conversations-webhook'],  // Twilio Conversations (group MMS) inbound (no token)
+  [['GET'], '/api/gdrive/connect'], [['GET'], '/api/gdrive/callback'],   // Google OAuth browser redirects
+  // Twilio Voice webhooks (signature-validated): voice.js wires inbound/status/outbound;
+  // index.js TwiML points at the rest; routes/conference.js owns the conference-* three.
+  ...['outbound', 'inbound', 'status', 'child-status', 'dial-complete', 'voicemail-fallback', 'voicemail-done',
+    'transcription', 'recording', 'outbound-dial-complete', 'conference-join', 'conference-status', 'conference-recording']
+    .map(p => [['POST'], '/api/voice/' + p]),
+  [['GET'], /^\/api\/social-media\/img\/[^/]+$/],  // public images so Meta/LinkedIn can fetch them
+  [['GET'], '/api/social-media/queue'], [['POST'], '/api/social-media/result'],   // n8n (checks its own shared key)
+  [['POST', 'OPTIONS'], '/api/track/beacon'],      // tracking pixel beacons (public)
+  [['GET'], '/track.js'],                          // tracking snippet served to public sites
+]
+
+const isApiPath = (p) => p === '/api' || p.startsWith('/api/')
+// Lower-case and drop ONE trailing slash: exactly what Express's default router ignores.
+const routeForm = (p) => { const s = String(p).toLowerCase(); return s.length > 1 && s.endsWith('/') ? s.slice(0, -1) : s }
+// Decoded form: percent-decoded, backslashes as slashes, empty and '.' segments dropped, '..'
+// resolved. Returns null for a malformed encoding.
+function decodedForm(p) {
+  let d
+  try { d = decodeURIComponent(p) } catch { return null }
+  const out = []
+  for (const seg of d.replace(/\\/g, '/').split('/')) {
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') out.pop(); else out.push(seg)
+  }
+  return ('/' + out.join('/')).toLowerCase()
+}
+function isPublicRoute(method, p) {
+  return PUBLIC_ROUTES.some(([methods, path]) => methods.includes(method) && (typeof path === 'string' ? path === p : path.test(p)))
+}
+const isTokenInQueryPath = (p) => p.startsWith('/api/inbox/recording/') || p.startsWith('/api/inbox/media/') || p === '/api/inbox/stream'
+
+// Middleware. Attaches req.user (principal). Mount at the app root, before every protected router.
 export function requireAuth(req, res, next) {
-  if (req.path === '/api/auth/login' || req.path === '/api/auth/verify') return next()
-  if (req.path === '/api/db-status') return next() // public diagnostics
-  if (req.path === '/api/health') return next() // Render health probe — must be unauth
-  if (req.path === '/api/sierra/webhook') return next() // Sierra calls this
-  if (req.path === '/api/clients/fb-webhook') return next() // Zapier Facebook Lead Ads intake (checks its own shared key)
-  if (req.path === '/api/inbox/parse-inbound') return next() // SendGrid Inbound Parse posts here (no token)
-  if (req.path === '/api/email/events') return next() // SendGrid Event Webhook (signature-verified when key configured)
-  if (req.path === '/api/inbox/twilio-inbound') return next() // Twilio posts incoming texts here (no token)
-  if (req.path === '/api/inbox/twilio-status') return next() // Twilio posts delivery status here (no token)
-  if (req.path === '/api/inbox/conversations-webhook') return next() // Twilio Conversations (group MMS) inbound (no token)
-  if (req.path === '/api/gdrive/connect' || req.path === '/api/gdrive/callback') return next() // Google OAuth browser redirects
-  if (req.path.startsWith('/api/voice/') && req.path !== '/api/voice/token' && req.path !== '/api/voice/setup' && req.path !== '/api/voice/backfill-call-clients') return next() // Twilio Voice webhooks (signature-validated)
-  if (req.path.startsWith('/api/social-media/img/')) return next() // public images so Meta/LinkedIn can fetch them
-  if (req.path === '/api/social-media/queue' || req.path === '/api/social-media/result') return next() // n8n (checks its own shared key)
-  if (req.path === '/api/track/beacon') return next() // tracking pixel beacons (public)
-  if (req.path === '/track.js') return next() // tracking snippet served to public sites
+  const pathname = (req.baseUrl || '') + (req.path || '/')   // what the router matches on
+  const raw = routeForm(pathname)
+  const decoded = decodedForm(pathname)
+  if (decoded === null) return res.status(400).json({ error: 'Bad request' })
+  const method = req.method === 'HEAD' ? 'GET' : req.method
+  if (isPublicRoute(method, raw) && isPublicRoute(method, decoded)) return next()
   // Recording/voicemail media proxy: <audio> can't set headers, so accept a token
   // in the query string (validated the same way) as well as the header.
-  if (req.path.startsWith('/api/inbox/recording/') || req.path.startsWith('/api/inbox/media/') || req.path === '/api/inbox/stream') {
+  if (isTokenInQueryPath(raw) && isTokenInQueryPath(decoded)) {
     if (verifyToken(req.query.token) || verifyToken(req.headers['x-auth-token'])) return next()
     return res.status(401).json({ error: 'Unauthorized' })
   }
-  if (!req.path.startsWith('/api/')) return next()
+  if (!isApiPath(raw) && !isApiPath(decoded)) return next()   // static assets / SPA shell
   const principal = principalFor(decodeToken(req.headers['x-auth-token']))
   if (!principal) return res.status(401).json({ error: 'Unauthorized' })
   req.user = principal
@@ -201,6 +268,19 @@ export function requirePermission(permission) {
       logAudit({ action: 'authz.denied', entity_type: 'permission', entity_id: permission, req })
       res.status(403).json({ error: 'You do not have permission to do that.' })
     }).catch(() => res.status(403).json({ error: 'Forbidden' }))
+  }
+}
+
+// Route guard for operations limited to named people rather than a role. `envName` holds a
+// comma-separated list of user emails, read on every request. Unset or empty means nobody.
+// Used for database restore: the Hub Automation account is an admin and must not be able to
+// replace the live database (owner decision 2026-12-03).
+export function requireListedEmail(envName) {
+  return (req, res, next) => {
+    const allowed = String(process.env[envName] || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+    if (req.user?.email && allowed.includes(String(req.user.email).toLowerCase())) return next()
+    logAudit({ action: 'authz.denied', entity_type: 'allowlist', entity_id: envName, req })
+    res.status(403).json({ error: `This is limited to the people named in ${envName}.` })
   }
 }
 

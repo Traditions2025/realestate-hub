@@ -6,7 +6,8 @@ import { statfsSync, readFileSync, existsSync, appendFileSync, writeFileSync } f
 import { initDb, getDbStatus } from './database.js'
 import db from './database.js'
 
-import authRouter, { requireAuth } from './routes/auth.js'
+import authRouter, { requireAuth, requirePermission, requireListedEmail } from './routes/auth.js'
+import { logAudit } from './auth/audit.js'
 import bookingRouter from './routes/booking.js'
 import usersRouter, { ensureOwnerSeed } from './routes/users.js'
 import adminRouter from './routes/admin.js'
@@ -514,7 +515,7 @@ async function start() {
 
   // Configure the Slack webhook URL at runtime (stored in app_settings, never
   // in source control). Body: { webhook_url }. Returns whether it's set.
-  app.post('/api/slack/config', (req, res) => {
+  app.post('/api/slack/config', requirePermission('settings.edit'), (req, res) => {
     try {
       const { webhook_url } = req.body || {}
       if (!webhook_url || !/^https:\/\/hooks\.slack\.com\//.test(webhook_url)) {
@@ -533,7 +534,7 @@ async function start() {
 
   // ---- FOLLOW UP BOSS connection (no lead/contact sync yet) ----
   // Store the FUB API key (in app_settings, never in git) and report status.
-  app.post('/api/fub/config', async (req, res) => {
+  app.post('/api/fub/config', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { api_key } = req.body || {}
       if (!api_key || typeof api_key !== 'string' || api_key.length < 20) {
@@ -635,7 +636,7 @@ async function start() {
       inbound_webhook: (process.env.HUB_BASE_URL || 'https://realestate-hub-1rzu.onrender.com') + '/api/inbox/twilio-inbound',
     })
   })
-  app.post('/api/settings/twilio', (req, res) => {
+  app.post('/api/settings/twilio', requirePermission('settings.edit'), (req, res) => {
     const { account_sid, auth_token, from_number, messaging_service_sid, enabled } = req.body || {}
     if (account_sid !== undefined) db.setSetting('twilio_account_sid', String(account_sid || '').trim())
     if (auth_token) db.setSetting('twilio_auth_token', String(auth_token).trim()) // only overwrite if a new value is provided
@@ -820,7 +821,7 @@ async function start() {
     catch (e) { res.status(500).json({ ok: false, error: e.message }) }
   })
   // One-time setup: create API key + TwiML app + wire the number's voice webhooks.
-  app.post('/api/voice/setup', async (_req, res) => {
+  app.post('/api/voice/setup', requirePermission('settings.edit'), async (_req, res) => {
     try { const { ensureVoiceInfra } = await import('./voice.js'); res.json(await ensureVoiceInfra(HUB_BASE)) }
     catch (e) { res.status(500).json({ ok: false, error: e.message }) }
   })
@@ -974,10 +975,12 @@ async function start() {
       res.json({ orphans: orphans.length, linked })
     } catch (e) { res.status(500).json({ error: e.message }) }
   })
-  // Send a one-off test text (verify outbound works end to end).
-  app.post('/api/settings/twilio/test-send', async (req, res) => {
+  // Send a one-off test text (verify outbound works end to end). Texts an arbitrary number,
+  // so it is an admin operation: settings.edit, and an audit row (last 4 digits only).
+  app.post('/api/settings/twilio/test-send', requirePermission('settings.edit'), async (req, res) => {
     const { to, body } = req.body || {}
     if (!to) return res.status(400).json({ error: 'to (phone number) is required' })
+    logAudit({ action: 'twilio.test_send', entity_type: 'phone', entity_id: String(to).replace(/\D/g, '').slice(-4), req })
     try {
       const { sendSms } = await import('./twilio.js')
       const base = process.env.HUB_BASE_URL || 'https://realestate-hub-1rzu.onrender.com'
@@ -987,7 +990,7 @@ async function start() {
   })
   // Point a Twilio number's inbound + status webhooks at the Hub (defaults to the
   // configured From number). Repoints it away from GoHighLevel/whatever it was on.
-  app.post('/api/settings/twilio/wire-number', async (req, res) => {
+  app.post('/api/settings/twilio/wire-number', requirePermission('settings.edit'), async (req, res) => {
     const base = process.env.HUB_BASE_URL || 'https://realestate-hub-1rzu.onrender.com'
     const b = req.body || {}
     const number = b.number || db.getSetting('twilio_from_number', '')
@@ -1421,7 +1424,7 @@ async function start() {
   // Put back FUB records this module wrote to in error, before the name guard existed.
   // Takes explicit {fubId, stage} entries - there is no "undo everything", because which
   // stage a wrongly-touched record should hold is a decision, not a rollback.
-  app.post('/api/fub/revert-push', async (req, res) => {
+  app.post('/api/fub/revert-push', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { revertPush } = await import('./fub-status-push.js')
       const entries = Array.isArray(req.body?.entries) ? req.body.entries.slice(0, 50) : []
@@ -1645,7 +1648,7 @@ async function start() {
   // Pull FUB conversations into the Hub timeline for a set of leads. Scoped by STATUS -
   // started on 'active' - so a run can never wander into the whole 264k-note history.
   // Takes {dry:true} first; resumable with afterId.
-  app.post('/api/fub/import-conversations', async (req, res) => {
+  app.post('/api/fub/import-conversations', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { importConversations } = await import('./fub-conversation-sync.js')
       res.json(await importConversations({
@@ -1660,7 +1663,7 @@ async function start() {
 
   // Bulk backfill for notes/calls - the full-history path. Paged and resumable by offset,
   // so a long run goes in short requests instead of one that outlives the proxy.
-  app.post('/api/fub/import-bulk', async (req, res) => {
+  app.post('/api/fub/import-bulk', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { importBulk } = await import('./fub-conversation-sync.js')
       res.json(await importBulk(String(req.body?.kind || 'note'), {
@@ -1964,7 +1967,7 @@ async function start() {
   }
 
   // FUB activity: import (upsert by fub_event_id) + read per client.
-  app.post('/api/fub/activity/import', (req, res) => {
+  app.post('/api/fub/activity/import', requirePermission('settings.edit'), (req, res) => {
     const rows = Array.isArray(req.body) ? req.body : (req.body?.activity || [])
     let added = 0, updated = 0
     const nn = (v) => (v === undefined || v === '' ? null : v)
@@ -2299,7 +2302,7 @@ ${signature}
 
   // Manual backup trigger — run the daily backup right now (useful for testing
   // or for a "make a backup before I do something risky" workflow).
-  app.post('/api/backup/now', async (_req, res) => {
+  app.post('/api/backup/now', requirePermission('settings.edit'), async (_req, res) => {
     try {
       const { runDailyBackup } = await import('./backup.js')
       const result = await runDailyBackup()
@@ -2310,7 +2313,7 @@ ${signature}
   })
 
   // List on-disk backups — for diagnostics and a future restore UI.
-  app.get('/api/backup/list', async (_req, res) => {
+  app.get('/api/backup/list', requirePermission('settings.edit'), async (_req, res) => {
     try {
       const { listBackups } = await import('./backup.js')
       res.json(listBackups())
@@ -2320,7 +2323,7 @@ ${signature}
   })
 
   // List ALL recovery candidates including .broken-* sidecar files in /data/.
-  app.get('/api/backup/candidates', async (_req, res) => {
+  app.get('/api/backup/candidates', requirePermission('settings.edit'), async (_req, res) => {
     try {
       const { listRecoveryCandidates } = await import('./backup.js')
       res.json(listRecoveryCandidates())
@@ -2334,7 +2337,10 @@ ${signature}
   // The current live DB is renamed aside first. After this call you must
   // restart the service (Render: Manual Deploy → Deploy latest commit) so
   // the new file is loaded into memory.
-  app.post('/api/backup/restore', async (req, res) => {
+  // Replacing the live database is limited to the people named in BACKUP_RESTORE_EMAILS, not
+  // to a role (owner decision 2026-12-03). Unset means nobody can restore through the API; a
+  // restore can still be done by hand.
+  app.post('/api/backup/restore', requirePermission('settings.edit'), requireListedEmail('BACKUP_RESTORE_EMAILS'), async (req, res) => {
     try {
       const { source } = req.body || {}
       if (!source) return res.status(400).json({ error: 'source path required' })
