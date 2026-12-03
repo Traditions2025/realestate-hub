@@ -148,7 +148,7 @@ router.get('/', (req, res) => {
   //   re-engaged         = activity in last 7d preceded by a 60+ day quiet gap
   const W = ctWindow()
   stats.today = { date: W.day }
-  stats.todays_events = safe(() => db.all('SELECT * FROM calendar_events WHERE event_date = ? ORDER BY COALESCE(start_time, "99:99") ASC', [W.day]), [])
+  stats.todays_events = safe(() => db.all("SELECT * FROM calendar_events WHERE event_date = ? ORDER BY COALESCE(start_time, '99:99') ASC", [W.day]), [])
 
   // ---- Internal people are NOT leads: the team's own records (Matt Smith, John, Hunter),
   // and professional partners/vendors (closers like Cherryl, lenders, inspectors). Matched by
