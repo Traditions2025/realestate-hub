@@ -119,8 +119,12 @@ test('the comparison numbers come from the PREVIOUS period, not this one', () =>
   // Seeded in last week and last month so a wrong window shows up as a wrong number.
   const b0 = S.appointmentScoreboard()
   const back = (d, n) => { const t = new Date(`${d}T12:00:00Z`); t.setUTCDate(t.getUTCDate() - n); return t.toISOString().slice(0, 10) }
-  const lastWeekDay = back(b0.week.from, 3)          // comfortably inside the previous week
-  const lastMonthDay = back(b0.month.from, 5)        // comfortably inside the previous month
+  // Early in a month the previous week overlaps the previous month (3 Dec 2026: last week is
+  // 23-29 Nov). 20 days before the 1st is always in the previous month and always before the
+  // previous week (a week starts at most 6 days before the 1st, so last week starts >= 13 days
+  // before it). The last-week fixture may also be in last month; count that, not assume it.
+  const lastWeekDay = back(b0.week.from, 3)          // inside the previous week
+  const lastMonthDay = back(b0.month.from, 20)       // inside the previous month, never in last week
   const mk = (bookedDay) => db.run(
     `INSERT INTO calendar_events (title, event_type, event_date, start_time, appt_status, is_sales_appointment, booked_at)
      VALUES (?,?,?,?,?,?,?)`,
@@ -129,7 +133,8 @@ test('the comparison numbers come from the PREVIOUS period, not this one', () =>
   mk(lastMonthDay)
   const b1 = S.appointmentScoreboard()
   assert.equal(b1.prev_week_set, b0.prev_week_set + 1, 'last week moved by one')
-  assert.equal(b1.prev_month_set, b0.prev_month_set + 1, 'last month moved by one')
+  const inPrevMonth = (d) => d < b0.month.from && d >= back(b0.month.from, new Date(`${back(b0.month.from, 1)}T12:00:00Z`).getUTCDate())
+  assert.equal(b1.prev_month_set, b0.prev_month_set + 1 + (inPrevMonth(lastWeekDay) ? 1 : 0), 'last month moved by its fixtures')
   assert.equal(b1.week.set, b0.week.set, 'this week did not move')
 })
 

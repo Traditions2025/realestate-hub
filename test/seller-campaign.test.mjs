@@ -15,6 +15,10 @@ await initDb()
 // is gated, is asserted in test/automation-tasks.test.mjs.
 db.setSetting('automation_tasks_enabled', '1')
 
+// Production creates these at startup (scheduling.js adds calendar_events.appt_status; the
+// listing campaign creates fb_listing_campaigns). A fresh test database needs the same.
+;(await import('../server/scheduling.js')).initScheduling()
+;(await import('../server/fb-listing-campaign.js')).initFbListingCampaign()
 const m = await import('../server/seller-campaign.js')
 m.initSellerCampaign()
 
