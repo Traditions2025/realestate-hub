@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import db from '../database.js'
+import { pickWritable, setClause, rejectUnknownFields } from '../writable-fields.js'
 import { syncGoogleCalendar } from '../scheduler.js'
 
 const router = Router()
@@ -123,10 +124,11 @@ router.post('/appointment', async (req, res) => {
 })
 
 router.put('/:id', (req, res) => {
-  const fields = req.body
+  const { fields, rejected } = pickWritable('calendar_events', req.body)   // body keys become SQL column names (P0-6)
+  if (rejected.length) return rejectUnknownFields(res, 'PUT /api/calendar/:id', rejected)
   fields.updated_at = new Date().toISOString()
   const keys = Object.keys(fields)
-  const sets = keys.map(k => `${k} = ?`).join(', ')
+  const sets = setClause('calendar_events', keys)
   const values = [...keys.map(k => n(fields[k])), Number(req.params.id)]
   db.run(`UPDATE calendar_events SET ${sets} WHERE id = ?`, values)
   res.json({ success: true })

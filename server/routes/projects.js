@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import db from '../database.js'
+import { pickWritable, setClause, rejectUnknownFields } from '../writable-fields.js'
 
 const router = Router()
 const n = (v) => v === undefined ? null : v
@@ -47,10 +48,11 @@ router.post('/', (req, res) => {
 })
 
 router.put('/:id', (req, res) => {
-  const fields = req.body
+  const { fields, rejected } = pickWritable('projects', req.body)   // body keys become SQL column names (P0-6)
+  if (rejected.length) return rejectUnknownFields(res, 'PUT /api/projects/:id', rejected)
   fields.updated_at = new Date().toISOString()
   const keys = Object.keys(fields)
-  const sets = keys.map(k => `${k} = ?`).join(', ')
+  const sets = setClause('projects', keys)
   const values = [...keys.map(k => n(fields[k])), Number(req.params.id)]
 
   db.run(`UPDATE projects SET ${sets} WHERE id = ?`, values)

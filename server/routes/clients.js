@@ -1662,7 +1662,11 @@ router.post('/fb-webhook', async (req, res) => {
   res.json({ success: true, client_id: r2.client_id, matched_existing: r2.matched_existing })
 })
 router.put('/:id', async (req, res) => {
-  const fields = req.body
+  // Body keys become column names below, so only allowlisted ones get through (P0-6).
+  // Imported here rather than at the top so this fix stays inside the PUT handler.
+  const { pickWritable, setClause, rejectUnknownFields } = await import('../writable-fields.js')
+  const { fields, rejected } = pickWritable('clients', req.body)
+  if (rejected.length) return rejectUnknownFields(res, 'PUT /api/clients/:id', rejected)
   // A full address pasted into the Address field auto-splits into city/state/zip
   // (only filling those when the request didn't set them itself) and fixes casing.
   if (typeof fields.address === 'string' && fields.address.trim()) {
@@ -1725,7 +1729,7 @@ router.put('/:id', async (req, res) => {
   }
   fields.updated_at = new Date().toISOString()
   const keys = Object.keys(fields)
-  const sets = keys.map(k => `${k} = ?`).join(', ')
+  const sets = setClause('clients', keys)
   const values = [...keys.map(k => n(fields[k])), Number(req.params.id)]
 
   db.run(`UPDATE clients SET ${sets} WHERE id = ?`, values)
