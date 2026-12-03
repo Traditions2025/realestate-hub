@@ -1417,7 +1417,7 @@ async function start() {
   // Put back FUB records this module wrote to in error, before the name guard existed.
   // Takes explicit {fubId, stage} entries - there is no "undo everything", because which
   // stage a wrongly-touched record should hold is a decision, not a rollback.
-  app.post('/api/fub/revert-push', async (req, res) => {
+  app.post('/api/fub/revert-push', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { revertPush } = await import('./fub-status-push.js')
       const entries = Array.isArray(req.body?.entries) ? req.body.entries.slice(0, 50) : []
@@ -1641,7 +1641,7 @@ async function start() {
   // Pull FUB conversations into the Hub timeline for a set of leads. Scoped by STATUS -
   // started on 'active' - so a run can never wander into the whole 264k-note history.
   // Takes {dry:true} first; resumable with afterId.
-  app.post('/api/fub/import-conversations', async (req, res) => {
+  app.post('/api/fub/import-conversations', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { importConversations } = await import('./fub-conversation-sync.js')
       res.json(await importConversations({
@@ -1656,7 +1656,7 @@ async function start() {
 
   // Bulk backfill for notes/calls - the full-history path. Paged and resumable by offset,
   // so a long run goes in short requests instead of one that outlives the proxy.
-  app.post('/api/fub/import-bulk', async (req, res) => {
+  app.post('/api/fub/import-bulk', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { importBulk } = await import('./fub-conversation-sync.js')
       res.json(await importBulk(String(req.body?.kind || 'note'), {
@@ -1960,7 +1960,7 @@ async function start() {
   }
 
   // FUB activity: import (upsert by fub_event_id) + read per client.
-  app.post('/api/fub/activity/import', (req, res) => {
+  app.post('/api/fub/activity/import', requirePermission('settings.edit'), (req, res) => {
     const rows = Array.isArray(req.body) ? req.body : (req.body?.activity || [])
     let added = 0, updated = 0
     const nn = (v) => (v === undefined || v === '' ? null : v)
@@ -2295,7 +2295,7 @@ ${signature}
 
   // Manual backup trigger — run the daily backup right now (useful for testing
   // or for a "make a backup before I do something risky" workflow).
-  app.post('/api/backup/now', async (_req, res) => {
+  app.post('/api/backup/now', requirePermission('settings.edit'), async (_req, res) => {
     try {
       const { runDailyBackup } = await import('./backup.js')
       const result = await runDailyBackup()
@@ -2330,7 +2330,7 @@ ${signature}
   // The current live DB is renamed aside first. After this call you must
   // restart the service (Render: Manual Deploy → Deploy latest commit) so
   // the new file is loaded into memory.
-  app.post('/api/backup/restore', async (req, res) => {
+  app.post('/api/backup/restore', requirePermission('settings.edit'), async (req, res) => {
     try {
       const { source } = req.body || {}
       if (!source) return res.status(400).json({ error: 'source path required' })

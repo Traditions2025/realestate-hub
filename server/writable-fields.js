@@ -76,6 +76,16 @@ const TABLES = {
     server: [],
     ignore: ['client_name'],   // joined in by GET /api/showings
   },
+  social_posts: {
+    // the post editor (src/pages/SocialMedia.jsx emptyPost) plus the two link columns the
+    // create endpoint accepts
+    writable: ['title', 'platform', 'post_type', 'content', 'media_url', 'scheduled_date', 'scheduled_time',
+      'status', 'hashtags', 'engagement_likes', 'engagement_comments', 'engagement_shares', 'notes',
+      'image_file', 'targets', 'listing_id', 'campaign_id'],
+    server: ['updated_at'],
+    // publish_status / published_at / publish_results belong to the n8n queue + result
+    // endpoints (and queue/unqueue); a post edit must not fake or reset a publish.
+  },
   templates: {
     writable: ['name', 'type', 'category', 'subject', 'body', 'is_html', 'tags'],
     server: ['updated_at'],

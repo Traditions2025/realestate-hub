@@ -5,6 +5,7 @@ import fs from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join, basename, extname } from 'path'
 import db from '../database.js'
+import { pickWritable, setClause, rejectUnknownFields } from '../writable-fields.js'
 
 const router = Router()
 const n = (v) => v === undefined ? null : v
@@ -216,11 +217,12 @@ router.post('/', (req, res) => {
 })
 
 router.put('/:id', (req, res) => {
-  const fields = { ...req.body }
+  const { fields, rejected } = pickWritable('social_posts', req.body)   // body keys become SQL column names (P0-6)
+  if (rejected.length) return rejectUnknownFields(res, 'PUT /api/social-media/:id', rejected)
   if (Array.isArray(fields.targets)) fields.targets = JSON.stringify(fields.targets)
   fields.updated_at = new Date().toISOString()
   const keys = Object.keys(fields)
-  const sets = keys.map(k => `${k} = ?`).join(', ')
+  const sets = setClause('social_posts', keys)
   const values = [...keys.map(k => n(fields[k])), Number(req.params.id)]
   db.run(`UPDATE social_posts SET ${sets} WHERE id = ?`, values)
   res.json({ success: true })

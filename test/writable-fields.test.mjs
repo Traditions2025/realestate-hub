@@ -37,6 +37,7 @@ const ROUTERS = {
   vendors: ['../server/routes/vendors.js', '/api/vendors'],
   tasks: ['../server/routes/tasks.js', '/api/tasks'],
   listings: ['../server/routes/listings.js', '/api/listings'],
+  social_posts: ['../server/routes/socialmedia.js', '/api/social-media'],
 }
 const app = express()
 app.use(express.json())
@@ -76,6 +77,7 @@ const FIX = {
   vendors: ["INSERT INTO vendors (company_name, category, notes) VALUES ('Test Account','Inspector','orig')", 'notes', 'contact_name'],
   tasks: ["INSERT INTO tasks (title, description) VALUES ('Test Account','orig')", 'description', 'title'],
   listings: ["INSERT INTO listings (property_address, notes) VALUES ('1 Test Account St','orig')", 'notes', 'description'],
+  social_posts: ["INSERT INTO social_posts (title, platform, notes) VALUES ('Test Account','Instagram','orig')", 'notes', 'title'],
 }
 const ID = {}
 // (db.run without params goes through exec(), which reports no lastInsertRowid)
@@ -83,7 +85,7 @@ for (const [t, [sql]] of Object.entries(FIX)) { db.run(sql); ID[t] = db.get(`SEL
 const row = (t) => db.get(`SELECT * FROM ${t} WHERE id=?`, [ID[t]])
 const url = (t) => `${ROUTERS[t][1]}/${ID[t]}`
 
-const STRICT = ['clients', 'calendar_events', 'marketing', 'notes', 'partners', 'pre_listings', 'projects', 'showings', 'templates', 'transactions', 'vendors']
+const STRICT = ['clients', 'calendar_events', 'marketing', 'notes', 'partners', 'pre_listings', 'projects', 'showings', 'templates', 'transactions', 'vendors', 'social_posts']
 
 test('P0-6: an injection key cannot read another table into a record (every PUT handler)', async () => {
   for (const t of Object.keys(FIX)) {
@@ -145,8 +147,10 @@ const UI = {
   transactions: literalKeys('../src/pages/Transactions.jsx', 'emptyTx')
     .filter(k => !/_invite_(signature|sent_at)$/.test(k)),   // echoed, deliberately not writable: tested below
   vendors: literalKeys('../src/pages/Vendors.jsx', 'emptyVendor'),
+  social_posts: literalKeys('../src/pages/SocialMedia.jsx', 'emptyPost'),
 }
 const sample = (t, k) => (t === 'clients' && k === 'type') ? 'seller' : (t === 'templates' && k === 'type') ? 'email'
+  : (t === 'social_posts' && k === 'targets') ? ['facebook']   // the editor sends an array
   : /(_min|_max|_amount|_price|budget|spent|leads_generated|referral_count|progress|reminder_minutes|rating|preferred|pinned|completed|is_html|_count)$/.test(k) ? 7
   : /date$/.test(k) ? '2026-12-01' : /time$/.test(k) ? '10:30' : /^state$/.test(k) ? 'IA'
   : k === 'lead_score' ? '87' : k === 'email' ? 'test.account@example.invalid' : k === 'phone' ? '(319) 555-0100'
@@ -202,4 +206,14 @@ test('clients PUT keeps its derived fields (address split, grade, cleared list) 
   assert.ok(c.lead_grade, 'grade derived')
   assert.equal(c.state, 'IA')
   assert.match(String(c.cleared_fields), /address/)
+})
+
+test('social posts: the publish state belongs to the n8n queue, not to a post edit', async () => {
+  db.run("UPDATE social_posts SET publish_status='idle' WHERE id=?", [ID.social_posts])
+  const r = await put(url('social_posts'), { publish_status: 'published', published_at: '2026-12-01T00:00:00Z' })
+  assert.equal(r.status, 400)
+  assert.equal(row('social_posts').publish_status, 'idle')
+  const ok = await put(url('social_posts'), { title: 'Test Account post', targets: ['facebook', 'instagram'] })
+  assert.equal(ok.status, 200, ok.text)
+  assert.equal(row('social_posts').targets, JSON.stringify(['facebook', 'instagram']))
 })

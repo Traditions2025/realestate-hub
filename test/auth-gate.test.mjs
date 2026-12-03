@@ -41,6 +41,8 @@ const mkUser = (name, email, role) => db.run(
   [name, email, hashPassword(PW), role]).lastInsertRowid
 const OWNER_ID = mkUser('Test Account Owner', 'owner.test@example.invalid', 'owner')
 mkUser('Test Account Agent', 'agent.test@example.invalid', 'agent')
+mkUser('Test Account ReadOnly', 'readonly.test@example.invalid', 'read_only')
+mkUser('Test Account Admin', 'admin.test@example.invalid', 'admin')
 const MARK = 'TestAccountGate' + crypto.randomBytes(4).toString('hex')
 const mkClient = () => db.run("INSERT INTO clients (first_name, last_name, type, status, notes) VALUES (?,?,'buyer',?,?)",
   [MARK, 'Test Account', 'active', 'untouched']).lastInsertRowid
@@ -64,6 +66,10 @@ app.get('/api/voice/token', (_req, res) => res.json({ voice_token: 'STUB-VOICE-T
 app.post('/api/voice/setup', (_req, res) => res.json({ setup: 'STUB' }))
 app.post('/api/voice/status', (_req, res) => res.sendStatus(204))   // a Twilio webhook
 app.post('/api/settings/twilio/test-send', requirePermission('settings.edit'), (_req, res) => res.json({ sent: 'STUB' }))
+// Destructive admin operations (index.js): database restore/backup and FUB revert/imports.
+const ADMIN_ROUTES = ['/api/backup/restore', '/api/backup/now', '/api/fub/revert-push',
+  '/api/fub/import-conversations', '/api/fub/import-bulk', '/api/fub/activity/import']
+for (const p of ADMIN_ROUTES) app.post(p, requirePermission('settings.edit'), (_req, res) => res.json({ ran: 'STUB' }))
 
 let srv, port
 before(async () => { srv = app.listen(0); await new Promise(r => srv.once('listening', r)); port = srv.address().port })
@@ -288,4 +294,33 @@ test('D: the real test-send route in server/index.js is wired with requirePermis
   // assert.ok, not assert.match: a failing match would dump all of index.js into the output.
   assert.ok(/app\.post\('\/api\/settings\/twilio\/test-send',\s*requirePermission\('settings\.edit'\),/.test(INDEX), 'test-send must require settings.edit')
   assert.ok(/import authRouter, \{[^}]*\brequirePermission\b[^}]*\} from '\.\/routes\/auth\.js'/.test(INDEX), 'index.js must import requirePermission')
+})
+
+test('destructive admin operations: no token 401, low-privilege roles 403, owner/admin allowed', async () => {
+  const tokens = {}
+  for (const r of ['readonly', 'agent', 'admin', 'owner']) tokens[r] = await login(`${r}.test@example.invalid`)
+  for (const p of ADMIN_ROUTES) {
+    for (const v of [p, p.toUpperCase(), p + '/']) {
+      const r = await raw('POST', v, { body: {} })
+      assert.equal(r.status, 401, `no token ${v}: ${r.status}`)
+      assert.ok(!r.body.includes('STUB'), `${v} reached the handler without a token`)
+    }
+    for (const role of ['readonly', 'agent']) {
+      const r = await raw('POST', p, { token: tokens[role], body: {} })
+      assert.equal(r.status, 403, `${role} ${p}: ${r.status}`)
+      assert.ok(!r.body.includes('STUB'), `${role} reached ${p}`)
+    }
+    for (const role of ['admin', 'owner']) {
+      const r = await raw('POST', p, { token: tokens[role], body: {} })
+      assert.equal(r.status, 200, `${role} ${p}: ${r.status}`)
+    }
+  }
+})
+
+test('the real admin routes in server/index.js carry requirePermission(settings.edit)', () => {
+  const INDEX = readFileSync(new URL('../server/index.js', import.meta.url), 'utf8')
+  for (const p of ADMIN_ROUTES) {
+    const line = `app.post('${p}', requirePermission('settings.edit'), `
+    assert.ok(INDEX.includes(line), `${p} must require settings.edit`)   // assert.ok: never dump index.js
+  }
 })
