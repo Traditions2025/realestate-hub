@@ -4,6 +4,8 @@ import LoginScreen from './components/LoginScreen'
 import ResetPassword from './components/ResetPassword'
 import CallWidget from './components/CallWidget'
 import { authFetch } from './api'
+import { usePoller } from './hooks/usePoller'
+import { reloadForChunkFailure, isChunkLoadError } from './lib/reloadGuard'
 import { chirpIfEnabled, chirp, soundEnabled, setSoundEnabled } from './lib/chirp.js'
 import { Toaster } from 'sonner'
 import { ConfirmHost } from './notify'
@@ -92,7 +94,10 @@ function NotificationBell() {
   // sound for messages that arrived hours ago (John, 2026-10-21).
   const lastSeenRef = useRef(null)
   const [soundOn, setSoundOn] = useState(() => soundEnabled())
-  const poll = () => authFetch('/api/notifications/unread-count').then(r => r.json()).then(d => {
+  // Every 30s through the shared poller (src/lib/poller.js): one request at a time, none while
+  // the tab is hidden, backing off while the server is failing. A rejected promise is what
+  // triggers the backoff, so a non-2xx answer throws here.
+  const poll = (signal) => authFetch('/api/notifications/unread-count', { signal }).then(r => { if (!r.ok) throw new Error(`API error: ${r.status}`); return r.json() }).then(d => {
     setUnread(d.unread || 0)
     const latest = d.latest || null
     const prev = lastSeenRef.current
@@ -100,8 +105,8 @@ function NotificationBell() {
     // Only a genuinely NEW inbound text makes a noise. A backup report or a campaign
     // response still raises the badge silently.
     if (prev !== null && latest && latest.id > prev && latest.type === 'inbound_text') chirpIfEnabled()
-  }).catch(() => {})
-  useEffect(() => { poll(); const t = setInterval(poll, 30000); return () => clearInterval(t) }, [])
+  })
+  const refreshBell = usePoller(poll, { interval: 30000 })
   useEffect(() => {
     const h = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false) }
     document.addEventListener('mousedown', h); return () => document.removeEventListener('mousedown', h)
@@ -111,7 +116,7 @@ function NotificationBell() {
     setOpen(o => !o)
     if (!open) authFetch('/api/notifications?limit=30').then(r => r.json()).then(d => { setItems(d.items || []); setUnread(d.unread || 0) }).catch(() => {})
   }
-  const go = (n) => { setOpen(false); if (n.id) authFetch(`/api/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {}); if (n.link) navigate(n.link); poll() }
+  const go = (n) => { setOpen(false); if (n.id) authFetch(`/api/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {}); if (n.link) navigate(n.link); refreshBell() }
   const markAll = () => { authFetch('/api/notifications/read-all', { method: 'POST' }).then(() => { setUnread(0); setItems(x => x.map(i => ({ ...i, read: 1 }))) }).catch(() => {}) }
   const enablePush = async () => {
     try {
@@ -223,11 +228,11 @@ function AccountMenu({ me, theme, toggleTheme, logout, size = 32 }) {
 // Lazy load pages so initial bundle is smaller
 // A failed dynamic import almost always means a NEW build was deployed while this tab was open
 // (the old chunk hash no longer exists). Reload once to pick up the fresh build instead of
-// leaving a route that "won't open". Guarded so it can never loop.
+// leaving a route that "won't open". At most once per 10 minutes (src/lib/reloadGuard.js): the
+// old 10-SECOND throttle made every open tab reload itself every ~10s during an outage, each
+// reload re-firing all of its start-up API calls. If it still fails, ErrorBoundary says so.
 const lazyWithReload = (importFn) => lazy(() => importFn().catch(err => {
-  const key = 'mst_chunk_reload_at'
-  const last = Number(sessionStorage.getItem(key) || 0)
-  if (Date.now() - last > 10000) { try { sessionStorage.setItem(key, String(Date.now())) } catch {} window.location.reload(); return new Promise(() => {}) }
+  if (reloadForChunkFailure()) return new Promise(() => {})
   throw err
 }))
 const Dashboard = lazyWithReload(() => import('./pages/Dashboard'))
@@ -319,6 +324,17 @@ class ErrorBoundary extends React.Component {
   componentDidCatch(err, info) { try { console.error('[app error]', err, info) } catch {} }
   componentDidUpdate(prev) { if (prev.routeKey !== this.props.routeKey && this.state.err) this.setState({ err: null }) }
   render() {
+    // A page whose code could not be downloaded (server down or restarting, or a deploy replaced
+    // it). Not a bug to send anyone: say what it is and offer the reload.
+    if (this.state.err && isChunkLoadError(this.state.err)) return (
+      <div role="alert" style={{ padding: 24, maxWidth: 700 }}>
+        <h2 style={{ marginTop: 0 }}>This page couldn't load.</h2>
+        <p style={{ color: 'var(--text-muted)', fontSize: 15.5 }}>The Hub server may be restarting or not responding. Wait a moment, then reload.</p>
+        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+          <button className="btn btn-primary" onClick={() => window.location.reload()}>Reload</button>
+        </div>
+      </div>
+    )
     if (this.state.err) return (
       <div style={{ padding: 24, maxWidth: 900 }}>
         <h2 style={{ color: '#ef4444', marginTop: 0 }}>Something went wrong on this page.</h2>
@@ -334,6 +350,20 @@ class ErrorBoundary extends React.Component {
     )
     return this.props.children
   }
+}
+
+// Suspense fallback while a page's code downloads. A download that hangs (server not answering)
+// used to leave "Loading..." on screen forever; after 12 seconds this says so and offers a reload.
+function RouteLoading() {
+  const [slow, setSlow] = useState(false)
+  useEffect(() => { const t = setTimeout(() => setSlow(true), 12000); return () => clearTimeout(t) }, [])
+  if (!slow) return <div className="page-loading">Loading...</div>
+  return (
+    <div role="alert" className="page-loading">
+      <div style={{ marginBottom: 12 }}>This is taking longer than expected. The Hub server may be slow or restarting.</div>
+      <button className="btn btn-secondary btn-sm" onClick={() => window.location.reload()}>Reload</button>
+    </div>
+  )
 }
 
 export default function App() {
@@ -519,7 +549,7 @@ export default function App() {
           )}
         </div>
         <ErrorBoundary>
-        <Suspense fallback={<div className="page-loading">Loading...</div>}>
+        <Suspense fallback={<RouteLoading />}>
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/transactions" element={<Transactions />} />

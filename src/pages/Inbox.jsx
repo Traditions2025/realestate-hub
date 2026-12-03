@@ -1,10 +1,13 @@
-import { notify, confirmDialog, LoadErrorBanner } from '../notify'
+import { notify, confirmDialog } from '../notify'
+import LoadProblem from '../lib/LoadProblem'
+import { usePoller } from '../hooks/usePoller'
+import { createLiveStream } from '../lib/liveStream'
 import { EMAIL_MAX_FILES, EMAIL_ACCEPT, readEmailAttachments, attachPayload, FileChip, EmailAttachBar, attachmentLabel } from '../components/emailAttachments.jsx'
 import DeliveryStatus from '../components/DeliveryStatus.jsx'
 import Endpoints from '../components/Endpoints.jsx'
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { authFetch } from '../api'
+import { authFetch, isAbortError } from '../api'
 import { phoneD10, phoneLabelMap } from './Clients'
 import Modal from '../components/Modal'
 import RichTextEditor from '../components/RichTextEditor'
@@ -250,6 +253,10 @@ export default function Inbox() {
   const [prospectCounts, setProspectCounts] = useState({ cx: 0, fsbo: 0 })
   useEffect(() => { try { localStorage.setItem('inbox_prospect', prospect) } catch {} }, [prospect])
   const [q, setQ] = useState('')
+  // The list reloads from the server when the search changes; debounced so typing "woodland"
+  // is one list request, not eight (each one is a scan of the message table).
+  const [qList, setQList] = useState('')
+  useEffect(() => { const t = setTimeout(() => setQList(q), 300); return () => clearTimeout(t) }, [q])
   // Deep search: every message ever, not just the threads on screen.
   //
   // The list above filters the latest 1000 rows of ONE folder on contact_name + subject +
@@ -261,7 +268,7 @@ export default function Inbox() {
   const [deepBusy, setDeepBusy] = useState(false)
   const [deepInfo, setDeepInfo] = useState(null)
   const [convos, setConvos] = useState(null)
-  const [loadError, setLoadError] = useState(false)
+  const [loadError, setLoadError] = useState(null)   // the Error from the last failed list load
   const [totalUnread, setTotalUnread] = useState(0)
   const [counts, setCounts] = useState({ by_channel: {} })
   const [sel, setSel] = useState(null)
@@ -312,35 +319,52 @@ export default function Inbox() {
   // Sequence guard: list requests fire on every filter click and SSE tick, and a slow
   // older response (possibly for a different folder) can land AFTER a newer one and
   // replace the list with stale, wrongly-ordered threads. Only the latest request renders.
+  // A newer load also ABORTS the one it replaces, so rapid filter clicks against a slow server
+  // leave one list request open, not one per click.
+  // Resolves true (loaded, or superseded/cancelled) or false (the server failed); never rejects.
   const loadSeqRef = useRef(0)
-  const load = useCallback(() => {
+  const listCtlRef = useRef(null)
+  const load = useCallback((signal) => {
     const seq = ++loadSeqRef.current
-    const p = new URLSearchParams({ folder, unread: unreadOnly ? '1' : '0', channels: channels.join(','), q })
+    if (listCtlRef.current) listCtlRef.current.abort()
+    const ctl = listCtlRef.current = new AbortController()
+    if (signal && typeof signal.addEventListener === 'function') { if (signal.aborted) ctl.abort(); else signal.addEventListener('abort', () => ctl.abort(), { once: true }) }
+    const p = new URLSearchParams({ folder, unread: unreadOnly ? '1' : '0', channels: channels.join(','), q: qList })
     if (assignFilter === 'mine' && myAgent) p.set('assigned', myAgent)
     else if (assignFilter === 'unassigned') p.set('assigned', 'unassigned')
     if (prospect) p.set('prospect', prospect)
-    authFetch('/api/inbox?' + p).then(r => r.json()).then(d => { if (seq !== loadSeqRef.current) return; setConvos(d.conversations || []); setTotalUnread(d.total_unread || 0); setProspectCounts(d.prospect_counts || { cx: 0, fsbo: 0 }); setLoadError(false) }).catch(() => { if (seq === loadSeqRef.current) { setConvos(c => c === null ? [] : c); setLoadError(true) } })
-    authFetch('/api/inbox/counts').then(r => r.json()).then(setCounts).catch(() => {})
-  }, [folder, unreadOnly, channels, q, assignFilter, myAgent, prospect])
+    authFetch('/api/inbox/counts', { signal: ctl.signal }).then(r => r.json()).then(setCounts).catch(() => {})
+    return authFetch('/api/inbox?' + p, { signal: ctl.signal }).then(r => { if (!r.ok) throw new Error(`API error: ${r.status}`); return r.json() }).then(d => { if (seq !== loadSeqRef.current) return true; setConvos(d.conversations || []); setTotalUnread(d.total_unread || 0); setProspectCounts(d.prospect_counts || { cx: 0, fsbo: 0 }); setLoadError(null); return true })
+      .catch((e) => { if (isAbortError(e)) return true; if (seq === loadSeqRef.current) { setConvos(c => c === null ? [] : c); setLoadError(e) } return false })
+  }, [folder, unreadOnly, channels, qList, assignFilter, myAgent, prospect])
   useEffect(() => { load() }, [load])
+  useEffect(() => () => { if (listCtlRef.current) listCtlRef.current.abort() }, [])
   useEffect(() => { authFetch('/api/inbox/agents').then(r => r.json()).then(a => setAgents(Array.isArray(a) ? a : [])).catch(() => {}) }, [])
   const chooseAgent = (a) => { setMyAgent(a); localStorage.setItem('mst_agent', a) }
   const assignThread = async (clientId, agent) => { await authFetch(`/api/inbox/thread/${clientId}/assign`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ agent }) }).catch(() => {}); load(); if (sel === clientId) authFetch(`/api/inbox/thread/${clientId}`).then(r => r.json()).then(d => { if (Array.isArray(d)) setThread(d) }).catch(() => {}) }
   // Real-time via Server-Sent Events: refresh the list + open thread the moment a
   // new message/call arrives. A slow poll stays as a backstop if SSE drops.
-  const refreshNow = useCallback(() => {
-    load()
-    if (sel) authFetch(`/api/inbox/thread/${sel}`).then(r => r.json()).then(d => { if (Array.isArray(d)) setThread(d) }).catch(() => {})
+  const refreshNow = useCallback((signal) => {
+    const list = load(signal)
+    if (sel) authFetch(`/api/inbox/thread/${sel}`, { signal }).then(r => r.json()).then(d => { if (Array.isArray(d)) setThread(d) }).catch(() => {})
+    return list.then(ok => { if (!ok) throw new Error('inbox refresh failed') })
   }, [load, sel])
+  // Backstop every 45s (also catches delivery-status updates) through the shared poller: one
+  // refresh at a time, none while hidden, backing off while the server fails. SSE events go
+  // through the same poller, so a burst of them is one refresh, never a pile.
+  const refreshInbox = usePoller(refreshNow, { interval: 45000, immediate: false })
+  // ONE stream per visit. It used to depend on refreshNow -> load -> the search text, so every
+  // keystroke closed and reopened it (each server-side connection runs its own 3-second DB
+  // poll). It is closed while the tab is hidden and reconnects with backoff after errors.
   useEffect(() => {
-    let es
-    try {
-      es = new EventSource(`/api/inbox/stream?token=${encodeURIComponent(localStorage.getItem('mst_token') || '')}`)
-      es.addEventListener('changed', refreshNow)
-    } catch {}
-    const t = setInterval(refreshNow, 45000)   // backstop (also catches delivery-status updates)
-    return () => { try { es && es.close() } catch {}; clearInterval(t) }
-  }, [refreshNow])
+    const s = createLiveStream({
+      url: () => `/api/inbox/stream?token=${encodeURIComponent(localStorage.getItem('mst_token') || '')}`,
+      events: { changed: () => refreshInbox() },
+      onReopen: () => refreshInbox(),
+    })
+    s.start()
+    return () => s.stop()
+  }, [refreshInbox])
 
   const openConvo = (c) => { if (c.is_group) openGroup(c); else if (c.unknown) openUnknown(c); else openThread(c.client_id) }
   const openGroup = (c) => {
@@ -549,7 +573,7 @@ export default function Inbox() {
         <button className="btn btn-primary" onClick={() => setCompose(true)}>✎ New Message</button>
       </div>
 
-      {loadError && <LoadErrorBanner what="the inbox" onRetry={load} />}
+      <LoadProblem error={loadError} what="the inbox" stale={!!(convos && convos.length)} onRetry={() => load()} />
       <div className={'inbox-panes' + (hasSelection ? ' has-selection' : '')} style={{ display: 'flex', gap: 0, border: '1px solid var(--border)', borderRadius: 10, overflow: 'hidden', height: 'calc(100dvh - 168px)', minHeight: 460 }}>
         {/* left: folders + filters */}
         <aside className="inbox-folders" style={{ width: 210, borderRight: '1px solid var(--border)', background: 'var(--bg-secondary)', padding: 14, flexShrink: 0 }}>
@@ -1273,11 +1297,14 @@ function GroupPane({ sel, onClose }) {
   const [rows, setRows] = React.useState([])
   const [reply, setReply] = React.useState('')
   const [sending, setSending] = React.useState(false)
-  const load = React.useCallback(() => authFetch('/api/inbox/group-thread?sid=' + encodeURIComponent(sel.sid)).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : [])).catch(() => {}), [sel.sid])
-  React.useEffect(() => { load(); const t = setInterval(load, 20000); return () => clearInterval(t) }, [load])
+  // Every 20s via the shared poller (single-flight, paused while hidden, backs off on failure);
+  // refresh() also runs it at once when the conversation changes and after a send.
+  const load = React.useCallback((signal) => authFetch('/api/inbox/group-thread?sid=' + encodeURIComponent(sel.sid), { signal }).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : [])), [sel.sid])
+  const refresh = usePoller(load, { interval: 20000, immediate: false })
+  React.useEffect(() => { refresh() }, [load, refresh])
   const send = async () => {
     if (!reply.trim()) return; setSending(true)
-    try { const d = await authFetch('/api/inbox/group-reply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversation_sid: sel.sid, body: reply.trim() }) }).then(r => r.json()); if (d.success) { setReply(''); load() } else notify(d.error || 'Reply failed') }
+    try { const d = await authFetch('/api/inbox/group-reply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversation_sid: sel.sid, body: reply.trim() }) }).then(r => r.json()); if (d.success) { setReply(''); refresh() } else notify(d.error || 'Reply failed') }
     catch (e) { notify('Reply failed: ' + e.message) } finally { setSending(false) }
   }
   let participants = []
@@ -1345,9 +1372,11 @@ function UnknownPane({ sel, onClose, onLinked }) {
   const [q, setQ] = React.useState(''); const [results, setResults] = React.useState([])
   const [busy, setBusy] = React.useState(false)
   const [reply, setReply] = React.useState(''); const [sending, setSending] = React.useState(false)
-  const load = React.useCallback(() => { authFetch('/api/inbox/unknown-thread?key=' + encodeURIComponent(sel.key)).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : [])).catch(() => {}) }, [sel.key])
-  React.useEffect(() => { load() }, [load])
-  React.useEffect(() => { const t = setInterval(load, 15000); return () => clearInterval(t) }, [load])
+  // Every 15s via the shared poller (single-flight, paused while hidden, backs off on failure);
+  // refresh() also runs it at once when the conversation changes and after a send.
+  const fetchRows = React.useCallback((signal) => authFetch('/api/inbox/unknown-thread?key=' + encodeURIComponent(sel.key), { signal }).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : [])), [sel.key])
+  const load = usePoller(fetchRows, { interval: 15000, immediate: false })
+  React.useEffect(() => { load() }, [fetchRows, load])
   React.useEffect(() => {
     if (q.trim().length < 2) { setResults([]); return }
     const t = setTimeout(() => authFetch('/api/inbox/contacts?q=' + encodeURIComponent(q.trim())).then(r => r.json()).then(d => setResults(Array.isArray(d) ? d : [])).catch(() => {}), 200)

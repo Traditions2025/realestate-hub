@@ -2,6 +2,7 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { BrowserRouter } from 'react-router-dom'
 import App from './App'
+import { reloadForChunkFailure } from './lib/reloadGuard'
 import './styles/app.css'
 
 ReactDOM.createRoot(document.getElementById('root')).render(
@@ -44,7 +45,7 @@ const reloadOnce = (key) => {
     sessionStorage.setItem(key, '1')
     setTimeout(() => { try { sessionStorage.removeItem(key) } catch {} }, 30000)
     window.location.reload()
-  } catch { window.location.reload() }
+  } catch { /* storage blocked: cannot record the reload, so do not risk a reload loop */ }
 }
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -56,7 +57,8 @@ if ('serviceWorker' in navigator) {
       // moment. Checking on focus is what makes it feel immediate: you come back to the
       // tab, it already has the new version. The check is a conditional request for
       // sw.js, so it costs a few hundred bytes.
-      const check = () => { try { reg.update() } catch {} }
+      // Skipped while hidden: the visibilitychange check below covers coming back.
+      const check = () => { if (document.hidden) return; try { reg.update() } catch {} }
       setInterval(check, 2 * 60 * 1000)
       document.addEventListener('visibilitychange', () => { if (!document.hidden) check() })
       window.addEventListener('online', check)
@@ -65,5 +67,7 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('controllerchange', () => reloadOnce('sw_reloaded'))
 }
 // A lazy route chunk that fails to load (stale tab requesting a chunk a newer
-// deploy replaced) reloads the app to the current build instead of white-screening.
-window.addEventListener('vite:preloadError', (e) => { e.preventDefault(); reloadOnce('chunk_reloaded') })
+// deploy replaced) reloads the app to the current build instead of white-screening. Same guard
+// as App.jsx's lazyWithReload (one shared record), so the two together reload at most once per
+// 10 minutes instead of each reloading on its own.
+window.addEventListener('vite:preloadError', (e) => { e.preventDefault(); reloadForChunkFailure() })

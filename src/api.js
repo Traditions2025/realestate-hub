@@ -33,30 +33,93 @@ function getToken() {
   return localStorage.getItem('mst_token') || ''
 }
 
-async function request(path, options = {}) {
-  const token = getToken()
-  const res = await fetch(apiUrl(`${BASE}${path}`), {
-    headers: {
-      'Content-Type': 'application/json',
-      'x-auth-token': token,
-    },
-    ...options,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  })
-  if (res.status === 401) {
-    // Token expired or invalid — force re-login. Only when a token actually
-    // existed: a 401 fired from the login screen (no token yet) must never
-    // reload, or the login page refreshes in an endless loop.
-    if (token) { localStorage.removeItem('mst_token'); window.location.reload() }
-    throw new Error('Unauthorized')
+// ---- Request timeouts and cancellation --------------------------------------
+// Before this, no request had a timeout: a hung server left the page on an endless spinner
+// with no error, and polling kept stacking new requests on top of the stuck ones (audit P1-9).
+// Every request now gives up after a while and says so with its OWN error, distinct from an
+// HTTP error, so a page can say "the server isn't responding" instead of spinning.
+//
+// Nothing here retries. A write that times out may still have gone through on the server
+// (aborting the request does not stop it there), so it is reported, never resent.
+//
+// Per call: authFetch(url, { timeout: ms }) / api.x({ timeout: ms }); timeout: 0 = no limit.
+// Cancel: pass { signal } (e.g. aborted on unmount); that rejects with an AbortError.
+export const READ_TIMEOUT_MS = 30_000     // GET/HEAD
+export const WRITE_TIMEOUT_MS = 120_000   // POST/PUT/PATCH/DELETE
+export const LONG_TIMEOUT_MS = 600_000    // known long operations, matched below
+// Calls that legitimately run long (exports, syncs, imports, backups, bulk sends, reports).
+// Their callers live in pages this module cannot change, so they are recognised by path.
+const LONG_RUNNING = /\/[\w-]*(?:export|backup|backfill|import|bulk|sync)[\w-]*(?:[/?#]|$)|\/reporting\//i
+
+export class RequestTimeoutError extends Error {
+  constructor(ms, method) {
+    const write = !/^(GET|HEAD)$/i.test(method || 'GET')
+    const secs = Math.round(ms / 1000)
+    super(write
+      ? `The Hub server didn't answer within ${secs} seconds. This may still have gone through, so check before trying again.`
+      : `The Hub server isn't responding (no answer after ${secs} seconds).`)
+    this.name = 'TimeoutError'
+    this.code = 'HUB_NOT_RESPONDING'
+    this.timeoutMs = ms
+    this.isWrite = write
   }
-  if (!res.ok) throw new Error(`API error: ${res.status}`)
-  return res.json()
+}
+export const isTimeoutError = (e) => !!e && e.code === 'HUB_NOT_RESPONDING'
+export const isAbortError = (e) => !!e && e.name === 'AbortError'
+
+// One AbortController per request, aborted by the timeout OR by the caller's own signal.
+function startTimer(url, method, callerSignal, timeout) {
+  const m = String(method || 'GET').toUpperCase()
+  const ms = timeout != null ? Number(timeout)
+    : LONG_RUNNING.test(String(url)) ? LONG_TIMEOUT_MS
+    : (m === 'GET' || m === 'HEAD') ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS
+  const ctl = new AbortController()
+  let timedOut = false
+  if (callerSignal) {
+    if (callerSignal.aborted) ctl.abort(callerSignal.reason)
+    else callerSignal.addEventListener('abort', () => ctl.abort(callerSignal.reason), { once: true })
+  }
+  const timer = ms > 0 && Number.isFinite(ms) ? setTimeout(() => { timedOut = true; ctl.abort() }, ms) : null
+  return {
+    signal: ctl.signal,
+    done() { if (timer) clearTimeout(timer) },
+    error(err) { if (timer) clearTimeout(timer); return timedOut ? new RequestTimeoutError(ms, m) : err },
+  }
+}
+
+async function request(path, options = {}) {
+  const { timeout, signal, ...rest } = options
+  const token = getToken()
+  const t = startTimer(path, rest.method, signal, timeout)
+  try {
+    const res = await fetch(apiUrl(`${BASE}${path}`), {
+      headers: {
+        'Content-Type': 'application/json',
+        'x-auth-token': token,
+      },
+      ...rest,
+      signal: t.signal,
+      body: rest.body ? JSON.stringify(rest.body) : undefined,
+    })
+    if (res.status === 401) {
+      // Token expired or invalid — force re-login. Only when a token actually
+      // existed: a 401 fired from the login screen (no token yet) must never
+      // reload, or the login page refreshes in an endless loop.
+      if (token) { localStorage.removeItem('mst_token'); window.location.reload() }
+      throw new Error('Unauthorized')
+    }
+    if (!res.ok) throw new Error(`API error: ${res.status}`)
+    return await res.json()
+  } catch (e) {
+    throw t.error(e)
+  } finally {
+    t.done()
+  }
 }
 
 export const api = {
   // Dashboard
-  dashboard: () => request('/dashboard'),
+  dashboard: (opts) => request('/dashboard', opts),
 
   // Transactions
   getTransactions: (params) => request('/transactions?' + new URLSearchParams(params || {})),
@@ -70,7 +133,9 @@ export const api = {
   getClientsPaged: async (params) => {
     const token = getToken()
     const url = apiUrl(`${BASE}/clients?` + new URLSearchParams(params || {}))
-    const res = await fetch(url, { headers: { 'Content-Type': 'application/json', 'x-auth-token': token } })
+    const t = startTimer(url, 'GET')
+    const res = await fetch(url, { headers: { 'Content-Type': 'application/json', 'x-auth-token': token }, signal: t.signal }).catch(e => { throw t.error(e) })
+    t.done()
     if (res.status === 401) { if (token) { localStorage.removeItem('mst_token'); window.location.reload() } throw new Error('Unauthorized') }
     if (!res.ok) throw new Error(`API error: ${res.status}`)
     const data = await res.json()
@@ -128,7 +193,13 @@ export const api = {
 }
 
 // Export for pages that use fetch() directly
-export function authFetch(url, options = {}) {
+//
+// Same return value as before (the Response, on any HTTP status). Additions: a timeout (see
+// above; it covers the wait for the server's answer, after which the caller reads the body),
+// and options.signal cancels it. options.timeout is consumed here, not passed to fetch.
+export function authFetch(url, opts = {}) {
+  const { timeout, ...options } = opts
+  const t = startTimer(url, options.method, options.signal, timeout)
   const token = getToken()
   // A FormData body has to set its OWN Content-Type, because only the browser knows the
   // multipart boundary it generated. Declaring application/json here overrode that, so
@@ -145,7 +216,9 @@ export function authFetch(url, options = {}) {
       'x-auth-token': token,
       ...options.headers,
     },
+    signal: t.signal,
   }).then(res => {
+    t.done()
     if (res.status === 401 && token) {
       localStorage.removeItem('mst_token')
       window.location.reload()
@@ -155,5 +228,5 @@ export function authFetch(url, options = {}) {
       throw new Error('Unauthorized')
     }
     return res
-  })
+  }, e => { throw t.error(e) })
 }
