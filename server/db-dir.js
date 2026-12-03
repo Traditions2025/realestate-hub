@@ -21,7 +21,7 @@
 //     enough to be real data, so a test can never be pointed at client records.
 //
 // Outside the test runner the result is byte-for-byte the old expression.
-import { mkdtempSync, existsSync, statSync } from 'fs'
+import { mkdtempSync, existsSync, statSync, readdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { fileURLToPath } from 'url'
 import { dirname, join, resolve } from 'path'
@@ -31,6 +31,32 @@ export const UNDER_TEST = !!process.env.NODE_TEST_CONTEXT
 
 // A real Hub database is tens to thousands of MB. Test fixtures are KB.
 const MAX_TEST_DB_BYTES = 20 * 1024 * 1024
+
+// Temp databases are removed (2026-12-03). Each test file is its own process, so
+// without cleanup every run left one directory per file behind: 1,960 of them and
+// 2 GB by the first full day, some holding rows a since-fixed test downloaded from
+// the live FSBO sheet. On exit this process removes its own directory (best effort:
+// on Windows the database file can still be open at exit, which makes removal fail),
+// and every new test process sweeps directories left by runs that ended long ago.
+const TEMP_PREFIX = 'hub-test-'
+const STALE_AFTER_MS = 6 * 60 * 60 * 1000   // far longer than any suite run
+
+export function sweepStaleTestDirs(now = Date.now(), olderThanMs = STALE_AFTER_MS) {
+  let removed = 0
+  try {
+    for (const name of readdirSync(tmpdir())) {
+      if (!name.startsWith(TEMP_PREFIX)) continue
+      const p = join(tmpdir(), name)
+      try {
+        const st = statSync(p)
+        if (!st.isDirectory() || now - st.mtimeMs < olderThanMs) continue
+        rmSync(p, { recursive: true, force: true })
+        removed++
+      } catch {}   // another test process may be removing it at the same moment
+    }
+  } catch {}
+  return removed
+}
 
 const samePath = (a, b) => {
   const norm = p => resolve(p).replace(/[\\/]+$/, '')
@@ -44,8 +70,11 @@ function resolveDbDir() {
 
   let dir = process.env.DB_DIR
   if (!dir) {
-    dir = mkdtempSync(join(tmpdir(), 'hub-test-'))
+    sweepStaleTestDirs()
+    dir = mkdtempSync(join(tmpdir(), TEMP_PREFIX))
     process.env.DB_DIR = dir
+    const own = dir
+    process.on('exit', () => { try { rmSync(own, { recursive: true, force: true }) } catch {} })
   }
   if (samePath(dir, REPO_ROOT)) {
     throw new Error(`[db-dir] Refusing to run a test against the repo root (${REPO_ROOT}). ` +

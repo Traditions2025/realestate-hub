@@ -14,6 +14,7 @@ import gdriveRouter from './routes/gdrive.js'
 import routingRouter from './routes/routing.js'
 import seedRouter, { autoSeedOnBoot } from './routes/seed.js'
 import { startScheduler } from './scheduler.js'
+import { slowRequestLogger, startStallWatch } from './observability.js'
 import { twimlRouter as confTwimlRouter, controlRouter as confControlRouter } from './routes/conference.js'
 import { purgeStopStatusEnrollments } from './lead-sequences.js'
 import { businessOpen } from './comms-logic.js'
@@ -220,6 +221,9 @@ async function start() {
   ensureOwnerSeed()
 
   const app = express()
+  // First middleware, so it times every request. Logs only method + path for requests
+  // slower than SLOW_REQUEST_MS (default 2000); never query strings. See observability.js.
+  app.use(slowRequestLogger())
   const PORT = process.env.PORT || 3001
 
   app.use(cors())
@@ -372,6 +376,9 @@ async function start() {
   // Start the in-memory tracking beacon flush timer (writes buffered events
   // to the DB every 10s in a single batch — see routes/tracking.js).
   startTrackingFlushTimer()
+  // Started after initDb, so the long boot is not mistaken for a freeze. Logs a [stall]
+  // line naming what was running whenever the event loop is blocked for 5 s or more.
+  startStallWatch()
 
   // Public tracking snippet — served as JS so Sierra's tracking-code area
   // can load it with a single <script src="..."> tag. Inline to avoid an
