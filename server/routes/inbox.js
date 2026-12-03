@@ -58,6 +58,46 @@ function phoneKey(p) {
   const digits = String(p).replace(/\D/g, '')
   return digits.length >= 10 ? digits.slice(-10) : null
 }
+
+// ---- Thread reads: the NEWEST messages, in true time order (2026-12-02) ----
+// The thread endpoints were `ORDER BY occurred_at ASC LIMIT 500`, which for any longer
+// conversation returned the START of it and dropped everything recent.
+// occurred_at is also stored in two formats, both UTC: toISOString() from nearly every
+// writer ('2026-12-01T15:00:00.000Z'), and SQLite datetime('now') ('2026-12-01 15:00:00')
+// on rows /api/email/backfill-thread-log copies from email_log.sent_at. As strings 'T'
+// sorts after ' ', so within one day string order is wrong; across days it is right.
+// So: take the newest `limit` by string order (one index walk; a shorter thread is then
+// complete). Any row the string order wrongly put below the cut is within a day of the
+// cut row, so also read the rows from two days before the cut row's day up to it (the
+// margin also covers any UTC offset a caller of /incoming might send), sort by real time
+// and keep the newest `limit`. Nothing outside that window can be newer than what is
+// inside it, and every read is an index range.
+// A value with no zone ('2026-12-01 15:00:00' or '2026-12-01T15:00:00') is UTC, like
+// every other value in the table. Date.parse alone would read the 'T' form as server-local.
+const occMs = (v) => {
+  if (v == null || v === '') return -Infinity
+  const s = String(v)
+  const t = Date.parse(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? s.replace(' ', 'T') + 'Z' : s)
+  return Number.isNaN(t) ? -Infinity : t
+}
+const byOccurred = (a, b) => (occMs(a.occurred_at) - occMs(b.occurred_at)) || ((a.id || 0) - (b.id || 0))
+const THREAD_LIMIT = 500
+function newestThreadRows(where, params, limit = THREAD_LIMIT) {
+  // `id DESC` breaks timestamp ties the same way byOccurred does (newest-inserted wins), and
+  // the window below is inclusive of the cut value, so equal timestamps are never split.
+  const top = db.all(`SELECT * FROM communications WHERE ${where} ORDER BY occurred_at DESC, id DESC LIMIT ?`, [...params, limit])
+  if (top.length < limit) return top.sort(byOccurred)
+  const edge = String(top[top.length - 1].occurred_at || '')
+  // A date-shaped but impossible value ('0000-00-00 ...', '2026-00-10 ...') parses to NaN:
+  // no window can be built from it, so read the whole thread rather than throw.
+  const edgeDay = /^\d{4}-\d{2}-\d{2}/.test(edge) ? Date.parse(edge.slice(0, 10) + 'T00:00:00Z') : NaN
+  const more = Number.isFinite(edgeDay)
+    ? db.all(`SELECT * FROM communications WHERE ${where} AND occurred_at >= ? AND occurred_at <= ?`,
+      [...params, new Date(edgeDay - 2 * 86400000).toISOString().slice(0, 10), edge])
+    : db.all(`SELECT * FROM communications WHERE ${where}`, params)   // no usable date at the cut: read it all
+  const seen = new Set(top.map(r => r.id))
+  return top.concat(more.filter(r => !seen.has(r.id))).sort(byOccurred).slice(-limit)
+}
 // Match an incoming sender to a hub client: email exact (case-insensitive) or phone.
 // When several duplicate leads share the same phone/email, an inbound reply must
 // land on the SAME record that holds the outgoing side of the conversation — not
@@ -224,9 +264,14 @@ router.get('/', (req, res) => {
 
   const where = []
   const params = []
-  if (folder === 'sent') where.push("direction = 'outgoing'")
+  // Unread filter: `+direction` stops the planner using idx_comm_dir_time, which it
+  // otherwise prefers (no sqlite_stat1) and then walks every incoming/outgoing row in
+  // time order looking for the few unread ones (measured 59 ms inbox, 155 ms sent, on a
+  // 165k-row copy). idx_comm_status (status, occurred_at) answers it in about 1 ms.
+  const dir = unreadOnly ? '+direction' : 'direction'
+  if (folder === 'sent') where.push(`${dir} = 'outgoing'`)
   else if (folder === 'closed') where.push("status = 'closed'")
-  else where.push("direction = 'incoming' AND status != 'closed'")   // inbox
+  else where.push(`${dir} = 'incoming' AND status != 'closed'`)   // inbox
   if (unreadOnly) where.push("status = 'unread'")
   if (channels.length) { where.push(`channel IN (${channels.map(() => '?').join(',')})`); params.push(...channels) }
   const sql = `SELECT ${listColumns()} FROM communications WHERE ${where.join(' AND ')} ORDER BY occurred_at DESC LIMIT 1000`
@@ -492,28 +537,58 @@ router.post('/comm/:id/transcribe', async (req, res) => {
 
 router.get('/thread/:clientId', (req, res) => {
   const cid = Number(req.params.clientId)
-  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC LIMIT 500', [cid])
+  // Newest 500, oldest first: all three callers expect ascending (Inbox renders it as-is;
+  // the profile and the Clients drawer reverse it themselves). See newestThreadRows.
+  const rows = newestThreadRows('client_id = ?', [cid])
   // Group texts are stored ONCE with client_id NULL + a conversation_sid (they belong to
   // no single profile). Surface every group conversation this lead is part of on their
   // profile: match by the group's participant list (group_meta) or by phone on any row.
   try {
     const client = db.get('SELECT phone FROM clients WHERE id = ?', [cid])
     const k = client && client.phone ? phoneKey(client.phone) : null
-    const groupRows = db.all('SELECT * FROM communications WHERE conversation_sid IS NOT NULL ORDER BY occurred_at ASC LIMIT 1000')
+    // Detection used to read the OLDEST 1000 group rows (SELECT *), so a newer group never
+    // appeared on its members' profiles; reading every group row instead cost ~2 ms per
+    // 1,000 rows on every thread open. It now reads (2026-12-03):
+    //  1. groups where one of this lead's own rows sits (a group reply matched to them):
+    //     idx_comm_client, this lead's rows only;
+    //  2. each group once, with its participant list (group_meta, only on the Hub's send
+    //     row): the distinct ids from a covering scan of idx_comm_conversation (index
+    //     only), then one seek per group. No new index: building one on boot added an
+    //     estimated 10-45 s to a production-sized start;
+    //  3. groups with NO participant list (created outside the Hub; their rows come from
+    //     the conversations webhook / healGroupThread, client_id = matchClient's one pick or
+    //     NULL): match this lead's phone against the senders, as before 2026-12-03, so a
+    //     duplicate lead with the same phone, or a lead created after their reply arrived,
+    //     still sees the group. Reads only those groups' rows, by idx_comm_conversation.
+    // `conversation_sid > ''`, not IS NOT NULL: without sqlite_stat1 the planner full-scans
+    // for IS NOT NULL.
     const mySids = new Set()
-    for (const g of groupRows) {
-      if (g.client_id === cid) { mySids.add(g.conversation_sid); continue }
-      if (!k) continue
-      if (phoneKey(g.from_addr) === k || phoneKey(g.to_addr) === k) { mySids.add(g.conversation_sid); continue }
+    for (const r of db.all("SELECT DISTINCT conversation_sid FROM communications WHERE client_id = ? AND conversation_sid > ''", [cid])) mySids.add(r.conversation_sid)
+    const noMeta = []
+    for (const g of db.all(`SELECT s.conversation_sid,
+        (SELECT m.group_meta FROM communications m WHERE m.conversation_sid = s.conversation_sid AND m.group_meta IS NOT NULL LIMIT 1) AS group_meta
+      FROM (SELECT DISTINCT conversation_sid FROM communications WHERE conversation_sid > '') s`)) {
+      if (mySids.has(g.conversation_sid)) continue
+      if (!g.group_meta) { noMeta.push(g.conversation_sid); continue }
       try {
-        const parts = (JSON.parse(g.group_meta || '{}').participants) || []
-        if (parts.some(p => phoneKey(p.phone) === k || Number(p.client_id) === cid)) mySids.add(g.conversation_sid)
+        const parts = (JSON.parse(g.group_meta).participants) || []
+        if (parts.some(p => (k && phoneKey(p.phone) === k) || Number(p.client_id) === cid)) mySids.add(g.conversation_sid)
       } catch {}
     }
+    for (let i = 0; k && i < noMeta.length; i += 500) {
+      const chunk = noMeta.slice(i, i + 500)
+      for (const r of db.all(`SELECT DISTINCT conversation_sid, from_addr FROM communications WHERE conversation_sid IN (${chunk.map(() => '?').join(',')}) AND from_addr > ''`, chunk)) {
+        if (phoneKey(r.from_addr) === k) mySids.add(r.conversation_sid)
+      }
+    }
     if (mySids.size) {
+      // Full rows for this lead's own groups only, the newest 500 of them.
       const seen = new Set(rows.map(r => r.id))
-      for (const g of groupRows) if (mySids.has(g.conversation_sid) && !seen.has(g.id)) { rows.push(g); seen.add(g.id) }
-      rows.sort((a, b) => String(a.occurred_at || '').localeCompare(String(b.occurred_at || '')))
+      const sids = [...mySids]
+      for (const g of newestThreadRows(`conversation_sid IN (${sids.map(() => '?').join(',')})`, sids)) {
+        if (!seen.has(g.id)) { rows.push(g); seen.add(g.id) }
+      }
+      rows.sort(byOccurred)
     }
   } catch (e) { console.error('[thread] group-merge:', e.message) }
   // Decorate OUTGOING emails with tracked engagement (SendGrid Event Webhook summaries on
@@ -560,7 +635,7 @@ router.post('/thread/:clientId/assign', (req, res) => {
 router.get('/unknown-thread', (req, res) => {
   const key = String(req.query.key || '')
   if (!key) return res.json([])
-  res.json(db.all('SELECT * FROM communications WHERE thread_key = ? AND client_id IS NULL ORDER BY occurred_at ASC LIMIT 500', [key]))
+  res.json(newestThreadRows('thread_key = ? AND client_id IS NULL', [key]))   // newest 500, oldest first
 })
 router.post('/unknown-thread/read', (req, res) => {
   const key = String(req.body?.key || '')
@@ -857,6 +932,25 @@ router.post('/incoming', (req, res) => {
   const from = b.from || b.from_addr || ''
   const to = b.to || b.to_addr || ''
   const externalId = b.external_id || `${channel}_${from}_${b.occurred_at || Date.now()}`
+  // Store occurred_at as ISO UTC like every other writer. A caller's string was stored
+  // verbatim, and one that does not start with a date sorts above every real message.
+  // A zone-less date-time ('2026-12-01 15:00:00' or '2026-12-01T15:00:00') is read as UTC,
+  // see occMs. A number (or a string of digits) is a Unix epoch: seconds below 1e11,
+  // milliseconds above. A value that cannot be read never drops the message: it is
+  // stored at the current time, with a warning that names the field only.
+  let occurredAt = nowIso()
+  if (b.occurred_at != null && b.occurred_at !== '') {
+    const v = b.occurred_at
+    let ms = occMs(v)
+    if (typeof v === 'number' || /^\s*\d+(\.\d+)?\s*$/.test(String(v))) { const n = Number(v); ms = n < 1e11 ? n * 1000 : n }
+    const d = new Date(ms)
+    // A date outside 2000-01-01 .. now + 2 days is a misread (a compact 20261201150000 read as
+    // an epoch lands in 2612 and would sit at the top of the Inbox for ever): store it at the
+    // current time instead (review finding, 2026-12-03).
+    const t = d.getTime()
+    if (Number.isFinite(t) && t >= Date.UTC(2000, 0, 1) && t <= Date.now() + 2 * 86400000) occurredAt = d.toISOString()
+    else console.warn('[inbox/incoming] occurred_at is not a readable date in range; stored with the current time')
+  }
 
   if (b.external_id) {
     const dup = db.get('SELECT id FROM communications WHERE external_id = ?', [externalId])
@@ -873,7 +967,7 @@ router.post('/incoming', (req, res) => {
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [channel, direction, client.id, `${client.first_name || ''} ${client.last_name || ''}`.trim(),
       from, to, b.subject || null, preview, b.body || null, externalId, `c${client.id}_${channel}`,
-      direction === 'outgoing' ? 'read' : 'unread', b.has_attachment ? 1 : 0, b.occurred_at || nowIso()])
+      direction === 'outgoing' ? 'read' : 'unread', b.has_attachment ? 1 : 0, occurredAt])
   res.status(201).json({ matched: true, id: r.lastInsertRowid, client_id: client.id })
 })
 
@@ -1961,7 +2055,7 @@ router.post('/group-reply', async (req, res) => {
 router.get('/group-thread', (req, res) => {
   const sid = String(req.query.sid || '')
   if (!sid) return res.json([])
-  const rows = db.all('SELECT * FROM communications WHERE conversation_sid = ? ORDER BY occurred_at ASC LIMIT 500', [sid])
+  const rows = newestThreadRows('conversation_sid = ?', [sid])   // newest 500, oldest first
   try { db.run("UPDATE communications SET status='read' WHERE conversation_sid=? AND status='unread'", [sid]) } catch {}
   res.json(rows)
 })
@@ -2081,7 +2175,7 @@ function threadTranscript(rows) {
 // the key moves so the Inbox never shows an old draft as fresh.
 export async function classifyLatestInbound(cid) {
   const ai = getAiClient(); if (!ai) return null
-  const rows = db.all('SELECT * FROM communications WHERE client_id=? ORDER BY occurred_at ASC', [Number(cid)])
+  const rows = db.all('SELECT * FROM communications WHERE client_id=? ORDER BY occurred_at ASC', [Number(cid)]).sort(byOccurred)
   const inc = latestIncoming(rows); if (!inc) return null
   const existing = db.get('SELECT based_on_msg_id, intent FROM inbox_ai WHERE client_id=?', [Number(cid)])
   if (existing && existing.based_on_msg_id === inc.id && existing.intent) return existing.intent
@@ -2153,7 +2247,7 @@ router.get('/thread/:clientId/ai', (req, res) => {
   const cid = Number(req.params.clientId)
   const client = db.get('SELECT id FROM clients WHERE id = ?', [cid])
   if (!client) return res.status(404).json({ error: 'Client not found' })
-  const rows = db.all('SELECT id, direction, channel, occurred_at FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid])
+  const rows = db.all('SELECT id, direction, channel, occurred_at FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid]).sort(byOccurred)
   const inc = latestIncoming(rows)
   const row = db.get('SELECT * FROM inbox_ai WHERE client_id = ?', [cid])
   const parse = (s) => { try { return JSON.parse(s || 'null') } catch { return null } }
@@ -2174,7 +2268,7 @@ router.post('/thread/:clientId/ai/suggest', async (req, res) => {
   const cid = Number(req.params.clientId)
   const client = db.get('SELECT * FROM clients WHERE id = ?', [cid])
   if (!client) return res.status(404).json({ error: 'Client not found' })
-  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid])
+  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid]).sort(byOccurred)
   const inc = latestIncoming(rows)
   // No inbound? Still draft — as proactive OUTREACH instead of a reply (the lead-profile
   // composer offers "Suggested reply" on any lead, including ones who've never written back).
@@ -2193,7 +2287,7 @@ router.post('/thread/:clientId/ai/adjust', async (req, res) => {
   const cid = Number(req.params.clientId)
   const client = db.get('SELECT * FROM clients WHERE id = ?', [cid])
   if (!client) return res.status(404).json({ error: 'Client not found' })
-  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid])
+  const rows = db.all('SELECT * FROM communications WHERE client_id = ? ORDER BY occurred_at ASC', [cid]).sort(byOccurred)
   const { instruction, context, current } = req.body || {}
   const MAP = { shorter: 'Make it noticeably shorter and tighter while keeping the personal hook.', casual: 'Make it warmer and more casual, like texting a friend, still professional enough to send.', direct: 'Make it more direct and to the point, without losing warmth.', warmer: 'Make it warmer and more personal.', regenerate: 'Rewrite it fresh, same intent, new wording and a new natural opening.' }
   const out = await generateReply(client, rows, MAP[instruction] || (instruction ? '' : 'Rewrite the reply.'), context, current)

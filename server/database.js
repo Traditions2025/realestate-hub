@@ -796,6 +796,13 @@ export async function initDb() {
   // Inbox list and counts fast (measured 0.4 s -> 0.08 s), but WITHOUT planner statistics they
   // also hijack per-lead lookups (see the ANALYZE step at the end of initDb). Declared here so
   // every database, test ones included, has the same indexes as production.
+  // INBOX INDEXES. First shipped in eb11626 (2026-12-01); that code was reverted but the
+  // indexes were not dropped, so production already has both. Re-declaring them keeps the
+  // schema in code equal to production; on a database that has them this is a no-op.
+  // Every Inbox list/count query filters on `direction` first and nothing else indexed it.
+  // BOTH are required together: with idx_comm_dir_time alone the planner (no sqlite_stat1)
+  // moved the unread counts off idx_comm_status and they went 0.1 ms -> 139 ms; the
+  // (direction, status) index covers those counts. Plans: test/inbox-query-plans.test.mjs.
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_dir_time ON communications(direction, occurred_at DESC)') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_comm_dir_status ON communications(direction, status)') } catch {}
   // Communications metadata for the full CRM comms center (2026-08-19). Safe,

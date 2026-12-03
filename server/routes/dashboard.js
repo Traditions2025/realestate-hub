@@ -3,7 +3,7 @@ import db from '../database.js'
 import { SMART_LIST_SQL } from './clients.js'
 import { commSummaryReady, commTotal } from '../comm-summary.js'
 import { fetchTodaysDeadlines } from '../daily-reminders.js'
-import { appointmentScoreboard } from '../scheduling.js'
+import { appointmentScoreboard, initScheduling } from '../scheduling.js'
 
 // ---- Central-time day boundaries. occurred_at is stored as UTC ISO, so "today" counts must
 // use the America/Chicago day window, never the raw UTC date. ----
@@ -22,6 +22,7 @@ function ctWindow() {
 }
 // Every command-center block is isolated: one failing query never takes the dashboard down.
 const safe = (fn, fallback) => { try { return fn() } catch (e) { console.error('[dashboard]', e.message); return fallback } }
+let schedulingReady = false   // scheduling.js initScheduling() has run in this process (see todays_events)
 
 const router = Router()
 
@@ -150,7 +151,13 @@ router.get('/', (req, res) => {
   //   re-engaged         = activity in last 7d preceded by a 60+ day quiet gap
   const W = ctWindow()
   stats.today = { date: W.day }
-  stats.todays_events = safe(() => db.all('SELECT * FROM calendar_events WHERE event_date = ? ORDER BY COALESCE(start_time, "99:99") ASC', [W.day]), [])
+  // A cancelled booking is not an appointment today. appt_status is added to calendar_events
+  // by scheduling.js initScheduling() (idempotent; appointmentScoreboard() below runs it on
+  // every load too), so make sure it exists first: a filter on a missing column would throw,
+  // and safe() would turn that back into "No appointments scheduled today".
+  // Once per process, not on every poll; a failed run is retried on the next request.
+  if (!schedulingReady) safe(() => { initScheduling(); schedulingReady = true })
+  stats.todays_events = safe(() => db.all("SELECT * FROM calendar_events WHERE event_date = ? AND COALESCE(appt_status, '') != 'cancelled' ORDER BY COALESCE(start_time, '99:99') ASC", [W.day]), [])
 
   // ---- Internal people are NOT leads: the team's own records (Matt Smith, John, Hunter),
   // and professional partners/vendors (closers like Cherryl, lenders, inspectors). Matched by

@@ -27,16 +27,10 @@ function getClient() {
   return _client
 }
 
-// One row per client. Cached analysis + the FUB bundle it was built from.
-try {
-  db.run(`CREATE TABLE IF NOT EXISTS followup_recommendations (
-    client_id INTEGER PRIMARY KEY,
-    data TEXT,
-    fub_data TEXT,
-    fingerprint TEXT,
-    analyzed_at TEXT
-  )`)
-} catch (e) { console.error('[followup] table init:', e.message) }
+// followup_recommendations (one row per client: cached analysis + the FUB bundle it was
+// built from) is created by initDb() in database.js. It was also created here at module
+// scope, which ESM runs during import, before index.js calls initDb(), so it threw on
+// every boot (2026-12-02). Never put database work at module scope in a router.
 
 const nowIso = () => new Date().toISOString()
 const centralToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago' }).format(new Date())
