@@ -40,6 +40,7 @@ function childEnv(dbDir) {
   }
   env.DB_DIR = dbDir
   env.FUB_API_KEY = 'fake-key-for-tests'   // fubConfigured() must be true; fetch is faked
+  env.SIERRA_API_KEY = 'fake-key-for-tests' // Release 2 removed the built-in fallback key
   return env
 }
 

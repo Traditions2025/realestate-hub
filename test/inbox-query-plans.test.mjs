@@ -19,6 +19,11 @@ for (const k of ['ANTHROPIC_API_KEY', 'TWILIO_AUTH_TOKEN', 'TWILIO_ACCOUNT_SID',
   delete process.env[k]
 
 await initDb()
+// Since Release 1.2 (2026-12-03) production runs ANALYZE at every boot, and on the 3 Dec backup
+// copy with statistics every Inbox page answers in 0.06-0.2 s. A tiny test database WITH
+// statistics would not plan like production, so these plan checks now pin the FALLBACK: the
+// planner with no statistics (what production gets if ANALYZE ever fails at boot).
+db.run('DELETE FROM sqlite_stat1'); db.run('ANALYZE sqlite_schema')
 const inboxRouter = (await import('../server/routes/inbox.js')).default
 
 const seen = new Map()   // sql -> params
@@ -43,10 +48,10 @@ after(() => { try { srv.close() } catch {} })
 
 const plan = (sql, params) => db.all('EXPLAIN QUERY PLAN ' + sql, params).map(r => r.detail)
 
-test('production conditions: both inbox indexes exist and there is no sqlite_stat1', () => {
+test('fallback conditions: both inbox indexes exist and the planner has no statistics', () => {
   const idx = db.all("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='communications'").map(r => r.name)
   assert.ok(idx.includes('idx_comm_dir_time') && idx.includes('idx_comm_dir_status'), idx.join(', '))
-  assert.equal(db.get("SELECT name FROM sqlite_master WHERE name='sqlite_stat1'"), null)
+  assert.equal(db.get('SELECT COUNT(*) n FROM sqlite_stat1').n, 0)
 })
 
 test('no inbox query full-scans communications', async () => {

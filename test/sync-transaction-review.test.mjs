@@ -10,6 +10,7 @@ import express from 'express'
 import Database from 'better-sqlite3'
 
 process.env.FUB_API_KEY = 'fake-key-for-tests'
+process.env.SIERRA_API_KEY = 'fake-key-for-tests' // Release 2 removed the built-in fallback key
 const db = (await import('../server/database.js')).default
 const { initDb, withTransaction, beginBulk, endBulk, inTransaction, inBulkMode } = await import('../server/database.js')
 await initDb()
