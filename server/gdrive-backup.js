@@ -8,7 +8,7 @@
 import db from './database.js'
 import { readFileSync, existsSync, statSync, createReadStream, createWriteStream, unlinkSync } from 'fs'
 import { pipeline } from 'stream/promises'
-import { dirname, join } from 'path'
+import { dirname, join, resolve as resolvePath } from 'path'
 import { fileURLToPath } from 'url'
 import zlib from 'zlib'
 
@@ -116,26 +116,37 @@ async function uploadResumable(name, filePath, mimeType, parentId) {
 }
 
 // Gzip the DB and upload it to Matt Smith Team Hub / Render, then prune old copies.
-export async function backupDbToGDrive() {
+export async function backupDbToGDrive(sourcePath) {
+  // Refuse the live file first, whatever the connection state (Phase 0, see below).
+  if (!sourcePath) throw new Error('backupDbToGDrive needs a verified snapshot path; the live database is never streamed')
+  if (resolvePath(sourcePath) === resolvePath(DB_PATH)) throw new Error('refusing to upload the live database file; pass a snapshot')
   if (!gdriveConnected()) return { skipped: 'not-connected' }
-  if (!existsSync(DB_PATH)) return { skipped: 'db-missing' }
+  if (!existsSync(sourcePath)) return { skipped: 'snapshot-missing' }
   // STREAMED, never buffered. The old version did readFileSync(DB_PATH) followed by
   // zlib.gzipSync: on a 2 GB instance that allocated the whole ~1.7 GB database plus the
   // gzip output, ran out of memory, and the error was swallowed into result.gdriveError.
   // That is why off-site backups silently stopped on 2026-11-17.
-  const rawSize = statSync(DB_PATH).size
-  if (rawSize < 8 * 1024) return { skipped: 'db-too-small' }
+  // Phase 0 (2026-12-03): NEVER stream the live database. It was read while other jobs wrote
+  // to it, so the off-site copy could be internally inconsistent and nothing checked it. The
+  // caller passes a verified snapshot (runDailyBackup: the nightly online-backup copy).
+  const rawSize = statSync(sourcePath).size
+  if (rawSize < 8 * 1024) return { skipped: 'snapshot-too-small' }
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const name = `realestate-hub.db.${stamp}.gz`
-  const tmp = join(DB_DIR, `gdrive-staging-${stamp}.gz`)
+  const already = sourcePath.endsWith('.gz')
+  const tmp = already ? sourcePath : join(DB_DIR, `gdrive-staging-${stamp}.gz`)
   let file, gzSize
+  const { reserve, release, SpaceError } = await import('./storage-guard.js')
+  const r = already ? { ok: true, token: null } : reserve('drive staging', Math.ceil(rawSize * 0.35))
+  if (!r.ok) throw new SpaceError(r)
   try {
-    await pipeline(createReadStream(DB_PATH), zlib.createGzip({ level: 6 }), createWriteStream(tmp))
+    if (!already) await pipeline(createReadStream(sourcePath), zlib.createGzip({ level: 6 }), createWriteStream(tmp))
     gzSize = statSync(tmp).size
     const { render } = await ensureBackupFolder()
     file = await uploadResumable(name, tmp, 'application/gzip', render)
   } finally {
-    try { unlinkSync(tmp) } catch {}
+    if (!already) { try { unlinkSync(tmp) } catch {} }
+    release(r.token)
   }
   db.setSetting('gdrive_last_backup_at', new Date().toISOString())
   db.setSetting('gdrive_last_backup_name', name)

@@ -31,6 +31,8 @@ const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
 
 import { DB_DIR } from './db-dir.js'   // single source of truth; see db-dir.js
+import { Worker } from 'worker_threads'
+import { reserve, release, SpaceError } from './storage-guard.js'
 const DB_PATH = join(DB_DIR, 'realestate-hub.db')
 const BACKUP_DIR = join(DB_DIR, 'backups')
 
@@ -56,13 +58,44 @@ export function backupDbToDisk(prefix = 'daily') {
   if (stats.size < 8 * 1024) return { skipped: 'db-too-small', size: stats.size }
   const filename = `realestate-hub.db.${prefix}-${tsLabel()}`
   const dest = join(BACKUP_DIR, filename)
-  // copyFileSync, not writeFileSync(readFileSync(...)): the read allocated a Node
-  // Buffer the size of the ENTIRE database (~1 GB) before anything was written. This
-  // function runs on every boot via the pre-boot snapshot in database.js, so that put
-  // a 1 GB allocation on the startup path of a 2 GB instance. copyFileSync hands the
-  // copy to the OS and holds no buffer at all.
-  copyFileSync(DB_PATH, dest)
-  return { path: dest, filename, size: stats.size, prefix }
+  // A PLAIN FILE COPY IS ONLY SAFE WHILE NOTHING IS WRITING. That is the startup snapshot
+  // (taken before the database is opened) and copies of backups. The live database is
+  // copied with snapshotLiveDb() (SQLite's online backup API) instead.
+  // A crash mid-write leaves a "hot" rollback journal next to the file; the database is
+  // only consistent together with it, so the journal is copied too (Phase 0, 2026-12-03).
+  const journal = DB_PATH + '-journal'
+  const extra = existsSync(journal) ? statSync(journal).size : 0
+  const r = reserve(`${prefix} snapshot`, stats.size + extra)
+  if (!r.ok) return { skipped: 'insufficient-space', reason: r.reason }
+  try {
+    // copyFileSync, not writeFileSync(readFileSync(...)): no 1 GB Buffer on the startup path.
+    copyFileSync(DB_PATH, dest)
+    if (extra) copyFileSync(journal, dest + '-journal')
+  } finally { release(r.token) }
+  return { path: dest, filename, size: stats.size, prefix, journal: !!extra }
+}
+
+// Consistent copy of the LIVE database (Phase 0, 2026-12-03): SQLite's online backup API,
+// in small steps that let the Hub keep serving between them (see database.js onlineBackup).
+// Replaces the plain file copy for the nightly backup. Space is reserved first.
+export async function snapshotLiveDb(prefix = 'daily') {
+  if (!existsSync(DB_PATH)) return { skipped: 'db-missing' }
+  ensureBackupDir()
+  const size = statSync(DB_PATH).size
+  if (size < 8 * 1024) return { skipped: 'db-too-small', size }
+  const filename = `realestate-hub.db.${prefix}-${tsLabel()}`
+  const dest = join(BACKUP_DIR, filename)
+  const r = reserve(`${prefix} snapshot`, Math.ceil(size * 1.05))
+  if (!r.ok) return { skipped: 'insufficient-space', reason: r.reason }
+  const t0 = Date.now()
+  try {
+    const { onlineBackup } = await import('./database.js')
+    await onlineBackup(dest)
+  } catch (e) {
+    try { unlinkSync(dest) } catch {}
+    throw e
+  } finally { release(r.token) }
+  return { path: dest, filename, size: statSync(dest).size, prefix, method: 'online-backup', seconds: Math.round((Date.now() - t0) / 100) / 10 }
 }
 
 export const GZ = '.gz'
@@ -108,7 +141,12 @@ export async function compressFile(src, { level = 6 } = {}) {
   if (!existsSync(src) || src.endsWith(GZ)) return { skipped: true }
   const tmp = src + '.gztmp', dest = src + GZ
   const before = statSync(src).size
-  await pipeline(createReadStream(src), createGzip({ level }), createWriteStream(tmp))
+  // A gzip copy of this database is ~18% of the original (0.34 of 1.92 GB measured); 35% is room to spare.
+  const r = reserve('compress backup', Math.ceil(before * 0.35))
+  if (!r.ok) throw new SpaceError(r)
+  try {
+    await pipeline(createReadStream(src), createGzip({ level }), createWriteStream(tmp))
+  } finally { release(r.token) }
   const after = statSync(tmp).size
   const head = Buffer.alloc(3)
   const fd = openSync(tmp, 'r'); try { readSync(fd, head, 0, 3, 0) } finally { closeSync(fd) }
@@ -236,6 +274,12 @@ export async function restoreFromFile(sourcePath) {
   if (stat.size < 1024) throw new Error('source file too small, likely empty')
 
   sweepStaging()
+  // Phase 0: a restore writes an unpacked staging copy (for a .gz) plus a copy of the current
+  // database set aside; reserve both before starting.
+  const need = (sourcePath.endsWith(GZ) ? stat.size * 6.5 : 0) + (existsSync(DB_PATH) ? statSync(DB_PATH).size : 0)
+  const space = reserve('restore', Math.ceil(need))
+  if (!space.ok) throw new SpaceError(space)
+  try {
   const ts = tsLabel()
   let staged = sourcePath, tmp = null
   if (sourcePath.endsWith(GZ)) {
@@ -247,12 +291,10 @@ export async function restoreFromFile(sourcePath) {
   // check runs first so the driver never opens a bogus file and leaves a handle on it.
   try {
     if (!looksLikeSqlite(staged)) throw new Error('refusing to restore: source is not a SQLite database')
-    const t = new Database(staged, { readonly: true, fileMustExist: true })
-    let integ, clients
-    try {
-      integ = Object.values(t.prepare('PRAGMA integrity_check').get())[0]
-      clients = t.prepare('SELECT COUNT(*) n FROM clients').get()?.n
-    } finally { t.close() }
+    // Checked in the worker thread (Phase 0): the Hub keeps serving while the file is read.
+    const chk = await integrityInWorker(staged)
+    if (chk.error) throw new Error('refusing to restore: ' + chk.error)
+    const integ = chk.integrity, clients = chk.clients
     if (integ !== 'ok') throw new Error('refusing to restore: integrity_check says ' + integ)
     if (!(clients > 0)) throw new Error('refusing to restore: source has no clients')
   } catch (e) {
@@ -264,6 +306,7 @@ export async function restoreFromFile(sourcePath) {
   copyFileSync(staged, DB_PATH)
   if (tmp) { try { unlinkSync(tmp) } catch {} }
   return { restoredFrom: sourcePath, backedUpAs: aside, size: statSync(DB_PATH).size, wasCompressed: !!tmp }
+  } finally { release(space.token) }
 }
 
 // Send the DB as a gzipped email attachment. Off-Render backup.
@@ -360,38 +403,75 @@ export async function backupDbViaEmail() {
 // Verify a backup file is a USABLE SQLite database, not just present. Opens it
 // read-only, runs PRAGMA integrity_check, and confirms core data is queryable.
 // "The job ran" is NOT the same as "a usable backup exists."
-export async function verifyBackupFile(path) {
-  let tmp = null
+//
+// Phase 0 (2026-12-03): the check runs in a WORKER THREAD (backup-verify-worker.js), so the
+// Hub keeps serving while it reads the whole file, and every result is RECORDED
+// (app setting backup_last_verify) so the admin health panel reads it instead of re-checking.
+// Only the nightly job calls this in production. A .gz is unpacked to a staging file first,
+// with its space reserved; on a full disk the check is skipped, never forced.
+function integrityInWorker(path, timeoutMs = 30 * 60000) {
+  return new Promise((resolve) => {
+    let done = false
+    const w = new Worker(new URL('./backup-verify-worker.js', import.meta.url), { workerData: { path } })
+    const timer = setTimeout(() => { if (!done) { done = true; w.terminate(); resolve({ error: 'verification timed out' }) } }, timeoutMs)
+    w.once('message', (m) => { if (!done) { done = true; clearTimeout(timer); resolve(m) } })
+    w.once('error', (e) => { if (!done) { done = true; clearTimeout(timer); resolve({ error: e.message }) } })
+    w.once('exit', (code) => { if (!done) { done = true; clearTimeout(timer); resolve({ error: `verifier exited (${code})` }) } })
+  })
+}
+// Saved BEFORE verifyBackupFile returns, so the health panel never reads an older result.
+async function recordVerification(path, result) {
   try {
-    if (!existsSync(path)) return { ok: false, reason: 'file missing' }
+    const { default: dbm } = await import('./database.js')
+    dbm.setSetting('backup_last_verify', JSON.stringify({ name: path.split(/[\\/]/).pop(), at: new Date().toISOString(), ...result }))
+  } catch {}
+}
+export async function verifyBackupFile(path) {
+  let tmp = null, res = null
+  try {
+    if (!existsSync(path)) return (res = { ok: false, reason: 'file missing' })
     const s = statSync(path)
-    if (!s.isFile() || s.size < 1024) return { ok: false, reason: 'file too small', sizeKb: Math.round(s.size / 1024) }
+    if (!s.isFile() || s.size < 1024) return (res = { ok: false, reason: 'file too small', sizeKb: Math.round(s.size / 1024) })
     let target = path
     if (path.endsWith(GZ)) {
-      tmp = join(DB_DIR, `verify-staging-${Date.now()}.db`)
-      await decompressFile(path, tmp)
+      // An unpacked copy is ~5.5x the .gz; reserve that before writing it.
+      const r = reserve('verify staging', Math.ceil(s.size * 6.5))
+      if (!r.ok) return (res = { ok: false, skipped: true, reason: r.reason })
+      try {
+        tmp = join(DB_DIR, `verify-staging-${Date.now()}.db`)
+        await decompressFile(path, tmp)
+      } finally { release(r.token) }
       target = tmp
     }
-    if (!looksLikeSqlite(target)) return { ok: false, reason: 'not a SQLite database' }
-    const bdb = new Database(target, { readonly: true, fileMustExist: true })
-    try {
-      const integ = bdb.prepare('PRAGMA integrity_check').get()
-      const integrity = integ ? Object.values(integ)[0] : null
-      let clients = null; try { clients = bdb.prepare('SELECT COUNT(*) n FROM clients').get()?.n ?? null } catch {}
-      return { ok: integrity === 'ok' && clients != null, integrity, clients, sizeKb: Math.round(s.size / 1024), compressed: !!tmp }
-    } finally { bdb.close() }
-  } catch (e) { return { ok: false, reason: e.message } }
-  finally { if (tmp) { try { unlinkSync(tmp) } catch {} } }
+    if (!looksLikeSqlite(target)) return (res = { ok: false, reason: 'not a SQLite database' })
+    const v = await integrityInWorker(target)
+    if (v.error) return (res = { ok: false, reason: v.error })
+    return (res = { ok: v.integrity === 'ok' && v.clients != null, integrity: v.integrity, clients: v.clients, sizeKb: Math.round(s.size / 1024), compressed: !!tmp })
+  } catch (e) { return (res = { ok: false, reason: e.message }) }
+  finally {
+    if (tmp) { try { unlinkSync(tmp) } catch {} }
+    if (res && !res.skipped && res.reason !== 'file missing') await recordVerification(path, res)
+  }
 }
 
-// Health snapshot for the admin dashboard: newest backup age + whether it verifies.
+// Health snapshot for the admin dashboard: newest backup age + the RECORDED verification.
+// Phase 0 (2026-12-03): opening the panel used to unpack the newest backup (usually a .gz,
+// ~1.9 GB) onto the production disk and run a full integrity check on the main thread,
+// freezing the Hub for minutes. It now only reads what the nightly job recorded.
 export async function getBackupHealth() {
   const backups = listBackups()
   const newest = backups[0] || null
   let ageHours = null, verify = null
   if (newest) {
     ageHours = Math.round(((Date.now() - new Date(newest.mtime).getTime()) / 3600000) * 10) / 10
-    verify = await verifyBackupFile(join(BACKUP_DIR, newest.name))
+    try {
+      const { default: dbm } = await import('./database.js')
+      const rec = JSON.parse(dbm.getSetting('backup_last_verify', '') || 'null')
+      // A .gz made by compressing the verified raw file is the same backup.
+      if (rec && (rec.name === newest.name || rec.name + GZ === newest.name)) verify = rec
+      else if (rec) verify = { ok: false, reason: `newest backup not verified yet (last verified: ${rec.name} at ${rec.at})`, last: rec }
+      else verify = { ok: false, reason: 'no verification recorded yet' }
+    } catch (e) { verify = { ok: false, reason: e.message } }
   }
   const stale = ageHours == null || ageHours > 48
   return {
@@ -407,7 +487,7 @@ export async function getBackupHealth() {
 export async function runDailyBackup() {
   const result = { startedAt: new Date().toISOString() }
   try {
-    result.disk = backupDbToDisk('daily')
+    result.disk = await snapshotLiveDb('daily')   // consistent online copy, not a file copy of the live db
     // 3, not 7. The 7 was set when a snapshot was ~200MB; at 1.7GB seven dailies plus
     // three pre-boots is 17GB on a 12GB disk, which cannot fit by arithmetic.
     result.diskRotate = rotateBackups('daily', 3)
@@ -436,7 +516,11 @@ export async function runDailyBackup() {
   // the reliable off-Render copy now that the DB exceeds the 25 MB email attachment cap.
   try {
     const { backupDbToGDrive, gdriveConnected } = await import('./gdrive-backup.js')
-    if (gdriveConnected()) result.gdrive = await backupDbToGDrive()
+    // Upload the VERIFIED consistent snapshot, never the live database (Phase 0, 2026-12-03).
+    // The newest daily may have been compressed after verification, so take the raw path if
+    // it is still there, else its .gz.
+    const src = result.disk?.path && result.diskVerify?.ok ? (existsSync(result.disk.path) ? result.disk.path : (existsSync(result.disk.path + GZ) ? result.disk.path + GZ : null)) : null
+    if (gdriveConnected()) result.gdrive = src ? await backupDbToGDrive(src) : { skipped: 'no verified snapshot to upload' }
   } catch (err) {
     result.gdriveError = err.message
     try { const { recordFailure } = await import('./failures.js'); recordFailure('backup', { ref: 'gdrive', summary: 'Google Drive off-site backup failed', error: err.message }) } catch {}

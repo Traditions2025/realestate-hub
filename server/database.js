@@ -2732,6 +2732,9 @@ export async function initDb() {
   // to route traffic to a sick instance, preserving the prior good one.
   try {
     const result = db.pragma('integrity_check', { simple: true })
+    // Recorded for the admin health panel, which reads this instead of re-checking a live
+    // 1.9 GB file on the main thread (Phase 0, 2026-12-03).
+    try { setSetting('db_last_integrity', JSON.stringify({ at: new Date().toISOString(), result: String(result), when: 'startup' })) } catch {}
     if (result && result !== 'ok') {
       console.error(`[db] !!! INTEGRITY CHECK FAILED AFTER MIGRATIONS: ${result}`)
     } else {
@@ -2921,11 +2924,26 @@ export function getDbStatus() {
 // Richer DB diagnostics for the admin System Health panel (Phase 15 / P0-4):
 // integrity, journal mode, size, migration count, and recent scheduler write errors.
 // Uses PRAGMA quick_check (fast) on the live file; full integrity is checked on backups.
+// Consistent copy of the LIVE database into destPath using SQLite's online backup API
+// (Phase 0, 2026-12-03). better-sqlite3 copies `pagesPerStep` pages per step and returns to
+// the event loop between steps, so the Hub keeps serving during the copy; writes made by this
+// connection while it runs are carried into the copy by SQLite. Used for the nightly backup
+// instead of a plain file copy of a file that is being written.
+export async function onlineBackup(destPath, pagesPerStep = 256) {
+  if (!db || !db._raw) throw new Error('database is not open')
+  return db._raw.backup(destPath, { progress: () => pagesPerStep })
+}
+
 export function getDbHealth() {
   const status = getDbStatus()
   const out = { ...status, size_mb: Math.round((status.file_size_kb / 1024) * 100) / 100 }
   const pragma = (name) => { try { const r = get(`PRAGMA ${name}`); return r ? Object.values(r)[0] : null } catch { return null } }
-  out.quick_check = (() => { try { const r = get('PRAGMA quick_check'); return r ? Object.values(r)[0] : null } catch (e) { return 'error: ' + e.message } })()
+  // Phase 0 (2026-12-03): the RECORDED startup integrity check, not a live quick_check. A
+  // quick_check reads the whole ~1.9 GB file on the main thread and froze the Hub every time
+  // the admin panel opened. The full check runs at every startup before requests are served.
+  const rec = (() => { try { return JSON.parse(getSetting('db_last_integrity', '') || 'null') } catch { return null } })()
+  out.quick_check = rec ? rec.result : 'not recorded yet'
+  out.integrity_checked_at = rec ? rec.at : null
   out.integrity_ok = out.quick_check === 'ok'
   out.journal_mode = pragma('journal_mode')
   out.page_count = pragma('page_count')

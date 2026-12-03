@@ -38,7 +38,16 @@ router.post('/config', requirePermission('settings.edit'), (req, res) => {
 
 router.get('/status', requirePermission('settings.view'), (_req, res) => res.json({ ...gdriveStatus(), redirect_uri: redirectUri() }))
 router.post('/backup-now', requirePermission('settings.edit'), async (_req, res) => {
-  try { res.json(await backupDbToGDrive()) } catch (e) { res.status(500).json({ error: e.message }) }
+  // Phase 0 (2026-12-03): upload a consistent online snapshot, never the live file. The
+  // snapshot exists only for this upload and is removed afterwards (it is not a kept backup).
+  let snap = null
+  try {
+    const { snapshotLiveDb } = await import('../backup.js')
+    snap = await snapshotLiveDb('drive-manual')
+    if (!snap.path) return res.status(507).json({ error: snap.reason || snap.skipped || 'snapshot not created' })
+    res.json(await backupDbToGDrive(snap.path))
+  } catch (e) { res.status(e.code === 'INSUFFICIENT_SPACE' ? 507 : 500).json({ error: e.message }) }
+  finally { if (snap?.path) { try { (await import('fs')).unlinkSync(snap.path) } catch {} } }
 })
 
 export default router

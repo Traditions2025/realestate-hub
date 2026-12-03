@@ -463,8 +463,11 @@ function HealthPanel() {
     authFetch('/api/admin/db-health').then(r => r.json()).then(d => setDbh(d && !d.error ? d : null)).catch(() => {})
     authFetch('/api/admin/failures?state=open').then(r => r.json()).then(d => setFailures(Array.isArray(d) ? d : [])).catch(() => {})
     authFetch('/api/admin/integrations').then(r => r.json()).then(d => setIntg(d && !d.error ? d : null)).catch(() => {})
+    // Recorded readings only (Phase 0, 2026-12-03): opening this panel never scans or unpacks anything.
+    authFetch('/api/admin/storage').then(r => r.json()).then(d => setStorage(d && !d.error ? d : null)).catch(() => {})
   }, [])
   const [intg, setIntg] = useState(null)
+  const [storage, setStorage] = useState(null)
   const exportTable = async (t) => {
     try {
       const r = await authFetch(`/api/admin/export/${t}`)
@@ -492,8 +495,28 @@ function HealthPanel() {
   if (err) return <div className="detail-section"><h4>System Health</h4><div style={{ color: '#ef4444', fontSize: 15.5 }}>{err}</div></div>
   const b = health?.backup
   const badge = (ok, okText, badText) => <span style={{ fontSize: 14.5, fontWeight: 700, padding: '2px 9px', borderRadius: 10, background: ok ? 'rgba(16,185,129,.12)' : 'rgba(239,68,68,.12)', color: ok ? '#10b981' : '#ef4444' }}>{ok ? okText : badText}</span>
+  const gb = (n) => (n == null ? '?' : (n / 1073741824).toFixed(2) + ' GB')
+  const st = storage?.reading
   return (
     <div>
+      {/* Disk storage (Phase 0, 2026-12-03): last 15-minute reading, growth, thresholds. */}
+      {st && (
+        <div className="detail-section" style={{ marginBottom: 16 }}>
+          <h4>Disk storage {badge(storage.level === 'ok', 'OK', storage.level === 'critical' ? 'CRITICAL' : 'WARNING')}</h4>
+          <div style={{ fontSize: 15.5 }}>
+            {gb(st.used_bytes)} used of {gb(st.total_bytes)} ({st.used_pct}%), {gb(st.free_bytes)} free.
+            Database {gb(st.db_bytes)}, backups {gb(st.backups_bytes)}{st.staging_bytes ? `, temporary files ${gb(st.staging_bytes)}` : ''}.
+          </div>
+          <div style={{ fontSize: 14.5, color: 'var(--text-muted)', marginTop: 4 }}>
+            {storage.growth?.usedPerDay7 != null ? `Growth ${Math.round(storage.growth.usedPerDay7 / 1048576)} MB/day over 7 days` : 'Growth: collecting history'}
+            {storage.eta_days != null ? `; about ${Math.round(storage.eta_days)} days until ${storage.thresholds.critPct}% full` : ''}.
+            {' '}Warning at {storage.thresholds.warnPct}%, critical at {storage.thresholds.critPct}%, {storage.thresholds.floorMb} MB always kept for leads, messages and CRM saves.
+            {' '}Reading taken {new Date(st.at).toLocaleString()}.
+          </div>
+          {storage.reasons?.length > 0 && <div style={{ fontSize: 14.5, color: storage.level === 'critical' ? '#ef4444' : '#f59e0b', marginTop: 4 }}>{storage.reasons.join(' · ')}</div>}
+          {storage.reservations?.length > 0 && <div style={{ fontSize: 14.5, color: 'var(--text-muted)', marginTop: 4 }}>Running: {storage.reservations.map(r => `${r.op} (${r.mb} MB)`).join(', ')}</div>}
+        </div>
+      )}
       {/* Integrations + queues (P2-6) */}
       {intg && (
         <div className="detail-section" style={{ marginBottom: 16 }}>

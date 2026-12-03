@@ -884,6 +884,13 @@ router.get('/export', requirePermission('settings.view'), (_req, res) => res.jso
 // 10 pre-boot + 14 daily backups ≈ 5GB — and every write in the Hub started
 // failing: transaction saves 500'd and logins bounced because the session
 // INSERT silently failed).
+// Storage status (Phase 0, 2026-12-03): the last light reading, growth, thresholds, running
+// space reservations and alert state. Reads memory and one small table; no disk scan.
+router.get('/storage', requirePermission('settings.view'), async (_req, res) => {
+  try { const { storageStatus } = await import('../storage-monitor.js'); res.json(storageStatus(db)) }
+  catch (e) { res.status(500).json({ error: e.message }) }
+})
+
 router.get('/disk', requirePermission('settings.view'), async (_req, res) => {
   try {
     const fs = await import('fs'); const path = await import('path')
