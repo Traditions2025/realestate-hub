@@ -79,3 +79,19 @@ test('with OWNER_PASSWORD and TEAM_PASSWORD unset, no owner account is seeded', 
     assert.equal(db.get("SELECT COUNT(*) n FROM users WHERE role='owner'").n, 1)
   } finally { delete process.env.OWNER_PASSWORD; delete process.env.OWNER_EMAIL }
 })
+
+test('with SIERRA_API_KEY unset, Sierra calls fail before any request is sent', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const url = new URL('../server/sierra-helper.js', import.meta.url).href
+  const body = `let calls = 0; globalThis.fetch = async () => { calls++; return { ok: true, json: async () => ({}) } };
+    const m = await import(${JSON.stringify(url)});
+    const out = [];
+    for (const f of [() => m.sierraGet('/leads'), () => m.sierraPost('/leads', {}), () => m.sierraPut('/leads/1', {})]) {
+      try { await f(); out.push('resolved') } catch (e) { out.push(/SIERRA_API_KEY is not set/.test(e.message) ? 'refused' : 'other:' + e.message) }
+    }
+    console.log('RESULT=' + out.join(',') + ' CALLS=' + calls); process.exit(0)`
+  const env = { ...process.env }; delete env.SIERRA_API_KEY
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', body], { env, encoding: 'utf8', timeout: 60000 })
+  const out = (r.stdout || '') + (r.stderr || '')
+  assert.match(out, /RESULT=refused,refused,refused CALLS=0/, out.slice(-1500))
+})

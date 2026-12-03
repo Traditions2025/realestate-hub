@@ -43,7 +43,8 @@ function decodeToken(token) {
   if (parts.length !== 2) return null
   const [payloadB64, signature] = parts
   const expected = crypto.createHmac('sha256', TOKEN_SECRET).update(payloadB64).digest('base64url')
-  if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null
+  const sigBuf = Buffer.from(signature), expBuf = Buffer.from(expected)
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null
   try {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString())
     if (!payload.exp || payload.exp < Date.now()) return null
@@ -267,6 +268,19 @@ export function requirePermission(permission) {
       logAudit({ action: 'authz.denied', entity_type: 'permission', entity_id: permission, req })
       res.status(403).json({ error: 'You do not have permission to do that.' })
     }).catch(() => res.status(403).json({ error: 'Forbidden' }))
+  }
+}
+
+// Route guard for operations limited to named people rather than a role. `envName` holds a
+// comma-separated list of user emails, read on every request. Unset or empty means nobody.
+// Used for database restore: the Hub Automation account is an admin and must not be able to
+// replace the live database (owner decision 2026-12-03).
+export function requireListedEmail(envName) {
+  return (req, res, next) => {
+    const allowed = String(process.env[envName] || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+    if (req.user?.email && allowed.includes(String(req.user.email).toLowerCase())) return next()
+    logAudit({ action: 'authz.denied', entity_type: 'allowlist', entity_id: envName, req })
+    res.status(403).json({ error: `This is limited to the people named in ${envName}.` })
   }
 }
 

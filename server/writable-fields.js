@@ -34,6 +34,8 @@ const TABLES = {
       // tag scripts (scripts outside src PUT {tags}); a person clearing a STOP after a number
       // change has explicit handling in the PUT handler
       'tags', 'hub_text_opt_out',
+      // batch scripts in mls-expired-cancelled/: realist-sell-score.js and notify-hub.js
+      'realist_sell_score', 'realist_matched_at', 'listing_agent',
     ],
     server: ['updated_at', 'address_key', 'cleared_fields', 'lead_grade', 'phone_sierra_shadow'],
   },

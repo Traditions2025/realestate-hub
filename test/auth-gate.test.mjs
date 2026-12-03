@@ -29,7 +29,7 @@ const express = (await import('express')).default
 const cors = (await import('cors')).default
 const { hashPassword } = await import('../server/auth/passwords.js')
 const authMod = await import('../server/routes/auth.js')
-const { requireAuth, requirePermission } = authMod
+const { requireAuth, requirePermission, requireListedEmail } = authMod
 const clientsRouter = (await import('../server/routes/clients.js')).default
 const usersRouter = (await import('../server/routes/users.js')).default
 const socialRouter = (await import('../server/routes/socialmedia.js')).default
@@ -70,6 +70,8 @@ app.post('/api/settings/twilio/test-send', requirePermission('settings.edit'), (
 const ADMIN_ROUTES = ['/api/backup/restore', '/api/backup/now', '/api/fub/revert-push',
   '/api/fub/import-conversations', '/api/fub/import-bulk', '/api/fub/activity/import']
 for (const p of ADMIN_ROUTES) app.post(p, requirePermission('settings.edit'), (_req, res) => res.json({ ran: 'STUB' }))
+// The restore route's full guard chain, using the real middleware (security review, 2026-12-03).
+app.post('/api/test/restore-gate', requirePermission('settings.edit'), requireListedEmail('BACKUP_RESTORE_EMAILS'), (_req, res) => res.json({ ran: 'STUB' }))
 
 let srv, port
 before(async () => { srv = app.listen(0); await new Promise(r => srv.once('listening', r)); port = srv.address().port })
@@ -323,4 +325,83 @@ test('the real admin routes in server/index.js carry requirePermission(settings.
     const line = `app.post('${p}', requirePermission('settings.edit'), `
     assert.ok(INDEX.includes(line), `${p} must require settings.edit`)   // assert.ok: never dump index.js
   }
+})
+
+// ---- security review follow-ups (2026-12-03) ----------------------------------------------
+
+test('restore is limited to the emails in BACKUP_RESTORE_EMAILS, not to a role', async () => {
+  const admin = await login('admin.test@example.invalid')
+  const owner = await login('owner.test@example.invalid')
+  const prev = process.env.BACKUP_RESTORE_EMAILS
+  try {
+    delete process.env.BACKUP_RESTORE_EMAILS
+    let r = await raw('POST', '/api/test/restore-gate', { token: admin, body: {} })
+    assert.equal(r.status, 403, `unset list must refuse even an admin, got ${r.status}`)
+    process.env.BACKUP_RESTORE_EMAILS = ' Admin.Test@example.invalid , someone@example.invalid'
+    r = await raw('POST', '/api/test/restore-gate', { token: admin, body: {} })
+    assert.equal(r.status, 200, `the listed admin must be allowed, got ${r.status}`)
+    r = await raw('POST', '/api/test/restore-gate', { token: owner, body: {} })
+    assert.equal(r.status, 403, `an owner who is not listed must be refused, got ${r.status}`)
+    r = await raw('POST', '/api/test/restore-gate', { body: {} })
+    assert.equal(r.status, 401)
+  } finally {
+    if (prev === undefined) delete process.env.BACKUP_RESTORE_EMAILS; else process.env.BACKUP_RESTORE_EMAILS = prev
+  }
+})
+
+test('the real restore route and the settings routes in server/index.js are guarded', () => {
+  const INDEX = readFileSync(new URL('../server/index.js', import.meta.url), 'utf8')
+  assert.ok(INDEX.includes("app.post('/api/backup/restore', requirePermission('settings.edit'), requireListedEmail('BACKUP_RESTORE_EMAILS'), "), 'restore must use the named-people list')
+  for (const [m, p] of [['post', '/api/slack/config'], ['post', '/api/fub/config'], ['post', '/api/settings/twilio'],
+    ['post', '/api/voice/setup'], ['post', '/api/settings/twilio/wire-number'], ['get', '/api/backup/list'], ['get', '/api/backup/candidates']]) {
+    assert.ok(INDEX.includes(`app.${m}('${p}', requirePermission('settings.edit'), `), `${m.toUpperCase()} ${p} must require settings.edit`)
+  }
+})
+
+test('clearing a STOP opt-out needs an admin; setting it does not', async () => {
+  const id = mkClient()
+  db.run('UPDATE clients SET hub_text_opt_out = 1 WHERE id = ?', [id])
+  for (const role of ['readonly', 'agent']) {
+    const t = await login(`${role}.test@example.invalid`)
+    for (const v of [0, '0', false, null]) {
+      const r = await raw('PUT', `/api/clients/${id}`, { token: t, body: { hub_text_opt_out: v } })
+      assert.equal(r.status, 403, `${role} clearing with ${JSON.stringify(v)}: ${r.status}`)
+      assert.equal(Number(clientRow(id).hub_text_opt_out), 1, `${role} cleared the opt-out`)
+    }
+  }
+  const agent = await login('agent.test@example.invalid')
+  const id2 = mkClient()
+  let r = await raw('PUT', `/api/clients/${id2}`, { token: agent, body: { hub_text_opt_out: 1 } })
+  assert.equal(r.status, 200, `an agent may still opt someone out, got ${r.status}`)
+  assert.equal(Number(clientRow(id2).hub_text_opt_out), 1)
+  const admin = await login('admin.test@example.invalid')
+  r = await raw('PUT', `/api/clients/${id}`, { token: admin, body: { hub_text_opt_out: 0 } })
+  assert.equal(r.status, 200, `an admin may clear it, got ${r.status}`)
+  assert.equal(Number(clientRow(id).hub_text_opt_out), 0)
+})
+
+test("the team's batch scripts can still write their fields (realist-sell-score.js, notify-hub.js)", async () => {
+  const t = await login('agent.test@example.invalid')
+  const id = mkClient()
+  let r = await raw('PUT', `/api/clients/${id}`, { token: t, body: { realist_sell_score: 77, realist_matched_at: '2026-12-03T00:00:00Z', lead_score: 5 } })
+  assert.equal(r.status, 200, `realist payload: ${r.status} ${r.body.slice(0, 200)}`)
+  r = await raw('PUT', `/api/clients/${id}`, { token: t, body: { off_market_date: '2026-12-01', mls_number: 'TEST-1', listing_agent: 'Test Account Agent' } })
+  assert.equal(r.status, 200, `notify-hub payload: ${r.status} ${r.body.slice(0, 200)}`)
+  const row = clientRow(id)
+  assert.equal(Number(row.realist_sell_score), 77)
+  assert.equal(row.listing_agent, 'Test Account Agent')
+})
+
+test('a prototype key as the sort order is ignored, not a 500', async () => {
+  const t = await login('agent.test@example.invalid')
+  for (const s of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    const r = await raw('GET', `/api/clients?sort=${s}&limit=5`, { token: t })
+    assert.equal(r.status, 200, `sort=${s}: ${r.status}`)
+  }
+})
+
+test('a token whose signature has non-ASCII characters of the right length is 401, not 500', async () => {
+  const payload = Buffer.from(JSON.stringify({ t: 'user', uid: OWNER_ID, jti: 'x', exp: Date.now() + 60000 })).toString('base64url')
+  const r = await raw('GET', '/api/clients', { headers: { 'x-auth-token': payload + '.' + '\u00e9'.repeat(43) } })
+  assert.equal(r.status, 401, `got ${r.status}`)
 })
