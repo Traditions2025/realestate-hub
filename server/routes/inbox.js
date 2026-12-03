@@ -944,8 +944,12 @@ router.post('/incoming', (req, res) => {
     let ms = occMs(v)
     if (typeof v === 'number' || /^\s*\d+(\.\d+)?\s*$/.test(String(v))) { const n = Number(v); ms = n < 1e11 ? n * 1000 : n }
     const d = new Date(ms)
-    if (Number.isFinite(d.getTime())) occurredAt = d.toISOString()
-    else console.warn('[inbox/incoming] occurred_at is not a readable date; stored with the current time')
+    // A date outside 2000-01-01 .. now + 2 days is a misread (a compact 20261201150000 read as
+    // an epoch lands in 2612 and would sit at the top of the Inbox for ever): store it at the
+    // current time instead (review finding, 2026-12-03).
+    const t = d.getTime()
+    if (Number.isFinite(t) && t >= Date.UTC(2000, 0, 1) && t <= Date.now() + 2 * 86400000) occurredAt = d.toISOString()
+    else console.warn('[inbox/incoming] occurred_at is not a readable date in range; stored with the current time')
   }
 
   if (b.external_id) {

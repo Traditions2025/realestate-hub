@@ -98,3 +98,18 @@ test('no occurred_at still means now', async () => {
   assert.match(at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
   assert.ok(Math.abs(Date.parse(at) - Date.now()) < 60000)
 })
+
+test('a value that reads as a date outside 2000 .. now + 2 days is stored at the current time, with a warning', async () => {
+  const warned = []
+  const origWarn = console.warn
+  console.warn = (...a) => { warned.push(a.join(' ')) }
+  try {
+    for (const bad of ['20261201150000', 99999999999, 1764601200123456, '20261201', '2026', 0, 100000000000, '2999-01-01T00:00:00Z', '1999-12-31T23:59:59Z']) {
+      const r = await post(bad)
+      assert.equal(r.status, 201, String(bad))
+      const at = stored((await r.json()).id)
+      assert.ok(Math.abs(Date.parse(at) - Date.now()) < 60000, `${JSON.stringify(bad)} must be stored at now, got ${at}`)
+    }
+  } finally { console.warn = origWarn }
+  assert.equal(warned.length, 9, warned.join(' | '))
+})
