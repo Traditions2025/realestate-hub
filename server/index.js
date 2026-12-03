@@ -2506,6 +2506,10 @@ ${signature}
 
     // Start auto-sync scheduler
     startScheduler()
+
+    // Per-lead message summary: first fill, then keeping moved/deleted messages correct.
+    // Small paced steps; never blocks for long (Release 1.3).
+    import('./comm-summary.js').then(m => m.startCommSummaryJob(db)).catch(e => console.error('[comm-summary] job not started:', e.message))
   })
 }
 

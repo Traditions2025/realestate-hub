@@ -11,6 +11,7 @@ import db, { initDb } from '../server/database.js'
 await initDb()
 db.run("INSERT INTO clients (first_name, last_name, type, status, tags) VALUES ('Test', 'Account', 'buyer', 'closed', '[]')")
 const mod = await import('../server/routes/clients.js')
+const cs = await import('../server/comm-summary.js')
 const app = express()
 app.use('/api/clients', mod.default)
 const server = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)) })
@@ -51,7 +52,8 @@ test('?timing=1 always measures real work', async () => {
   assert.equal(n, Object.keys(mod.SMART_LIST_SQL).length - mod.HEAVY_SMART_LISTS().length)
 })
 
-test('the badge counts never read the messages table on a page open (the 20-minute freeze, 2026-12-03)', async () => {
+test('while the summary is still filling, the 8 message-based badges are skipped, not counted (2026-12-03)', async () => {
+  cs._setCommSummaryReadyForTest(false)
   const heavy = mod.HEAVY_SMART_LISTS()
   assert.deepEqual([...heavy].sort(), ['cx_no_response', 'email_clicked_no_reply', 'fsbo_dom14_no_text_2w', 'fsbo_dom14_untexted',
     'nim_possible_return', 'past_client_no_email', 'responded_email', 'responded_text'])
@@ -64,6 +66,19 @@ test('the badge counts never read the messages table on a page open (the 20-minu
   for (const k of heavy) assert.ok(!(k in r.body.counts), `${k} must have no badge number (the page shows a dot)`)
   const all = await get('/smart-lists?heavy=1')
   for (const k of heavy) assert.ok(k in all.body, `?heavy=1 still counts ${k}`)
+  cs._setCommSummaryReadyForTest(true)
+})
+
+test('once the summary is ready, NO smart list reads the messages table and all 33 badges are counted (Release 1.3)', async () => {
+  cs._setCommSummaryReadyForTest(true)
+  assert.deepEqual(mod.HEAVY_SMART_LISTS(), [])
+  const seen = []
+  const orig = db.get
+  db.get = (sql, p) => { seen.push(sql); return orig(sql, p) }
+  let r
+  try { r = await get('/smart-lists?timing=1') } finally { db.get = orig }
+  assert.equal(seen.filter(q => /communications/i.test(q)).length, 0, 'no badge count may touch communications')
+  assert.equal(Object.keys(r.body.counts).length, Object.keys(mod.SMART_LIST_SQL).length, 'every badge has a number')
 })
 
 test('every smart list opens when clicked again, the 8 message-based ones included (Release 1.2)', async () => {

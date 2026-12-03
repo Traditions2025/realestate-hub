@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, renameSyn
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
 import { DB_DIR, UNDER_TEST } from './db-dir.js'
+import { setupCommSummary } from './comm-summary.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -2685,6 +2686,16 @@ export async function initDb() {
     }
   } catch (e) {
     console.error('[migration] Failed:', e.message)
+  }
+
+  // ---- PER-LEAD MESSAGE SUMMARY (Release 1.3, 2026-12-03) ----
+  // One small row per lead (counts + latest dates of texts/emails each way), kept current by
+  // triggers on communications and filled the first time by a paced background job. The eight
+  // message-based smart lists read it once it is complete. See server/comm-summary.js.
+  try {
+    setupCommSummary({ run, get, all, getSetting, setSetting })
+  } catch (e) {
+    console.error(`[comm-summary] setup failed (smart lists keep reading messages): ${e.message}`)
   }
 
   // ---- QUERY PLANNER STATISTICS (Release 1.2, 2026-12-03) ----

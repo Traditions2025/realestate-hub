@@ -8,6 +8,7 @@ import { phoneSearchClauses } from '../phone-search.js'
 import * as tagHistory from '../tag-history.js'
 import { ensureState, releaseWrongNumberBlock } from '../ai-followup/state.js'
 import { ensureStamped, prependNote, replaceNote, removeNote, splitNotes } from '../client-notes.js'
+import { commSummaryReady } from '../comm-summary.js'
 import { addressKey as addressKeyOf } from './admin.js'
 import { tidyPlace } from './email.js'
 import { carryFsboDecisionToSurvivor } from '../fsbo-followup.js'
@@ -42,10 +43,10 @@ let _smartCounts = { at: 0, data: null }
 // Badges that read the messages table are NOT counted on a page open (2026-12-03). Eight smart
 // lists (responded_email, responded_text, cx_no_response, ...) test each lead's messages. Before
 // Release 1.2 that froze the whole Hub for 20+ minutes: with no planner statistics, SQLite
-// walked every incoming message once per lead (see the ANALYZE step in database.js). With the
-// statistics, the lists open in well under a second when clicked, but their 8 badge counts
-// would still add ~1 s of messages-table reads to every Clients open, so they show a dot.
-// ?heavy=1 includes them (diagnostic only). Every rule is written up in docs/SMART-LISTS.md.
+// walked every incoming message once per lead (see the ANALYZE step in database.js). Since
+// Release 1.3 they read the per-lead summary once its first fill is complete; their rules then
+// no longer mention communications, so they count like any other badge. Until then they show
+// a dot. ?heavy=1 includes them (diagnostic only). Every rule is in docs/SMART-LISTS.md.
 const isHeavySmartList = key => /communications/i.test(SMART_LIST_SQL[key] || '')
 export const HEAVY_SMART_LISTS = () => Object.keys(SMART_LIST_SQL).filter(isHeavySmartList)
 
@@ -954,6 +955,54 @@ export const SMART_LIST_SQL = {
     `(EXISTS (SELECT 1 FROM ai_lead_state s WHERE s.client_id = clients.id AND s.ai_enabled = 1)
       AND NOT EXISTS (SELECT 1 FROM ai_scheduled_actions a WHERE a.client_id = clients.id AND a.state = 'pending')
       AND clients.id IN (SELECT client_id FROM followup_coverage WHERE coverage_status IN ('unprotected','at_risk')))`,
+}
+
+// ---- The eight message-based lists, answered from the per-lead summary (Release 1.3) ----
+// Same meaning as the rules above, but read from comm_summary (one small row per lead, see
+// server/comm-summary.js) instead of each lead's messages in the ~1 GB communications table.
+// Why each one is the same:
+//   "no outgoing email since X"     = latest outgoing email is before X (or none)
+//   "has replied by email/text"     = at least one incoming email/text
+//   "never texted"                  = zero outgoing texts
+//   "no incoming message since X"   = latest incoming message (any channel) is before X (or none)
+// Checked lead-for-lead against the rules above on a copy of the 3 Dec backup, and in
+// test/comm-summary.test.mjs. Until the summary's first fill is complete, the rules above are
+// used, exactly as before.
+const CS = col => `(SELECT cs.${col} FROM comm_summary cs WHERE cs.client_id = clients.id)`
+const NOT_JUNK_DNC = `lower(coalesce(clients.status,'')) NOT IN ('junk','donotcontact')`
+const FSBO_DOM14 = `clients.fsbo_status IS NOT NULL AND clients.fsbo_status != ''
+      AND ${NOT_JUNK_DNC}
+      AND clients.fsbo_dom IS NOT NULL AND clients.fsbo_dom != '' AND CAST(clients.fsbo_dom AS INTEGER) >= 14`
+export const SMART_LIST_SQL_SUMMARY = {
+  past_client_no_email:
+    `(${PAST_CLIENT_SQL} AND COALESCE(${CS('last_email_out')}, '') < datetime('now','-90 days'))`,
+  responded_email: `(COALESCE(${CS('email_in_n')}, 0) > 0 AND ${NOT_JUNK_DNC})`,
+  responded_text: `(COALESCE(${CS('text_in_n')}, 0) > 0 AND ${NOT_JUNK_DNC})`,
+  email_clicked_no_reply:
+    `(clients.last_email_clicked_at >= datetime('now','-7 days') AND ${NOT_JUNK_DNC}
+      AND COALESCE(${CS('last_in_any')}, '') < clients.last_email_clicked_at)`,
+  fsbo_dom14_untexted: `(${FSBO_DOM14} AND COALESCE(${CS('text_out_n')}, 0) = 0)`,
+  cx_no_response:
+    `(clients.status IN ('new','qualify','watch')
+      AND (clients.tags LIKE '%"Sierra: Cancelled"%' OR clients.tags LIKE '%"Sierra: Expired"%'
+           OR clients.tags LIKE '%"MLS: Cancelled"%' OR clients.tags LIKE '%"MLS: Expired"%')
+      AND COALESCE(${CS('text_in_n')}, 0) = 0)`,
+  fsbo_dom14_no_text_2w:
+    `(${FSBO_DOM14} AND COALESCE(${CS('last_text_out')}, '') < datetime('now','-14 days'))`,
+  nim_possible_return:
+    `(clients.status = 'not_in_market'
+      AND (COALESCE(${CS('last_in_any')}, '') >= datetime('now','-14 days')
+           OR (SELECT COUNT(*) FROM fub_activity fa WHERE fa.client_id=clients.id AND fa.occurred_at >= datetime('now','-7 days')) >= 3))`,
+}
+// The original message-table rules, kept for the fallback and for the equivalence tests.
+export const SMART_LIST_SQL_MESSAGES = Object.fromEntries(Object.keys(SMART_LIST_SQL_SUMMARY).map(k => [k, SMART_LIST_SQL[k]]))
+// Every reader (badges, the list route, the Dashboard, automation audiences) keeps using
+// SMART_LIST_SQL[key]; for these eight keys it now answers from the summary once it is ready.
+for (const k of Object.keys(SMART_LIST_SQL_SUMMARY)) {
+  Object.defineProperty(SMART_LIST_SQL, k, {
+    enumerable: true, configurable: false,
+    get: () => (commSummaryReady() ? SMART_LIST_SQL_SUMMARY[k] : SMART_LIST_SQL_MESSAGES[k]),
+  })
 }
 
 // Map sort key to SQL ORDER BY. Every entry gets a final `id ASC` tiebreak at query time

@@ -9,7 +9,7 @@ A smart list is not stored anywhere. It is a saved **rule** (a piece of SQL) in 
 There were three moving parts:
 
 1. **The rules**: `SMART_LIST_SQL` in `server/routes/clients.js`. These are NOT removed. Other parts of the Hub use them: the Dashboard tiles, and automation audiences through `buildClientFilter`.
-2. **The badge numbers**: `GET /api/clients/smart-lists` counts the lists when the Clients tab opens (cached for 2 minutes from Release 1). Since 3 Dec the 8 lists that read messages show a dot instead of a number; they still open normally when clicked.
+2. **The badge numbers**: `GET /api/clients/smart-lists` counts the lists when the Clients tab opens (cached for 2 minutes from Release 1). From Release 1.2 to 1.3 the 8 lists that read messages showed a dot instead of a number; with the per-lead summary (1.3) they are counted like the others.
 3. **The row of buttons**: the `SMART_LISTS` list in `src/pages/Clients.jsx`, with the label and the hover text of each button. Clicking one asked for the client list with `?smart=<key>`.
 
 ## Why they froze the Hub (found 3 Dec, fixed in Release 1.2)
@@ -27,11 +27,13 @@ Release 1.2 gives SQLite statistics at every startup (`ANALYZE`, about 0.1 s). M
 | Dashboard | 8 to 9 s | 1.8 s |
 | Inbox | 0.08 s | 0.08 s (keeps the 1 Dec speed-up) |
 
-The 8 message-based badges are still not counted on every page open, to keep the Clients tab light; a per-lead message summary can bring their numbers back later at almost no cost.
+### Release 1.3: the per-lead message summary
+
+Even with the right path, the 8 message-based lists took about 13 seconds on Render when clicked, and the Hub waited for them. Release 1.3 adds `comm_summary`: one small row per lead with how many texts and emails went each way and when the last one did. The database keeps it current itself (triggers on `communications`), and a background job fills it the first time in small paced steps. Once that first fill is complete, the 8 lists read the summary instead of the messages: same leads, checked lead for lead on a copy of the 3 Dec backup, and their badge numbers come back. Until then they use the message rules shown below, exactly as before. Code: `server/comm-summary.js`; the summary versions of the 8 rules are `SMART_LIST_SQL_SUMMARY` in `server/routes/clients.js`.
 
 The other 25 rules only read the leads table and small side tables; they are fast.
 
-The 8 slow ones (marked **reads messages** below): `past_client_no_email`, `responded_email`, `responded_text`, `email_clicked_no_reply`, `fsbo_dom14_untexted`, `cx_no_response`, `fsbo_dom14_no_text_2w`, `nim_possible_return`.
+The 8 message-based ones (marked **reads messages** below; the SQL shown is the message-table version, used until the summary is filled): `past_client_no_email`, `responded_email`, `responded_text`, `email_clicked_no_reply`, `fsbo_dom14_untexted`, `cx_no_response`, `fsbo_dom14_no_text_2w`, `nim_possible_return`.
 
 ## Two shared building blocks
 
