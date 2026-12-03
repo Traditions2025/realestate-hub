@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import db from '../database.js'
+import db, { withTransaction } from '../database.js'
 import { processLead, sierraGet, sierraPost, sierraPut, sierraDelete } from '../sierra-helper.js'
 
 // Map hub status (lowercase_with_underscores) → Sierra status (PascalCase, no spaces)
@@ -393,6 +393,7 @@ router.post('/sync-incremental-now', async (req, res) => {
 // (e.g. leads created after the last successful add) WITHOUT a full 45k resync.
 // A newly-created lead has updateDate == creationDate, so the updated pass alone
 // captures the gap; the created pass is belt-and-suspenders. Body: { since: 'YYYY-MM-DD' }.
+let syncSinceRunning = false   // one backfill at a time: a double click must not mean 2,000 API calls
 router.post('/sync-since', async (req, res) => {
   const sinceInput = String(req.body?.since || '').trim()
   if (!sinceInput) return res.status(400).json({ error: 'since (YYYY-MM-DD) required' })
@@ -405,10 +406,17 @@ router.post('/sync-since', async (req, res) => {
     { name: 'updated', filter: 'leadUpdateDateFrom', value: iso },
     { name: 'created', filter: 'leadCreationDateFrom', value: mmddyyyy },
   ]
+  if (syncSinceRunning) return res.status(409).json({ error: 'a sync-since backfill is already running' })
+  syncSinceRunning = true
   let added = 0, updated = 0
   const perPass = {}
   const seen = new Set()
-  db.beginBulk?.()
+  // One short transaction per page (P0-1, 2026-12-02). This used to hold ONE
+  // transaction across up to 1,000 awaited API calls; every unrelated write made
+  // meanwhile (inbound texts and emails included) joined it and was lost if the
+  // instance died before the end. Now each page commits before the next is requested,
+  // so an interrupted backfill keeps what it saved and can simply be re-run:
+  // processLead() is idempotent.
   try {
     for (const pass of passes) {
       let page = 1, hasMore = true, passCount = 0
@@ -419,13 +427,16 @@ router.post('/sync-since', async (req, res) => {
         })
         const rd = result.data || result
         const leads = rd.leads || []
+        if (!Array.isArray(leads)) throw new Error('Sierra /leads/find returned no leads array')
         if (!leads.length) break
-        for (const lead of leads) {
-          const r = processLead(lead)
-          if (r === 'added') added++
-          else if (r === 'updated') updated++
-          if (r) { seen.add(String(lead.id)); passCount++ }
-        }
+        withTransaction(() => {
+          for (const lead of leads) {
+            const r = processLead(lead)
+            if (r === 'added') added++
+            else if (r === 'updated') updated++
+            if (r) { seen.add(String(lead.id)); passCount++ }
+          }
+        })
         const totalPages = rd.totalPages || 1
         if (page >= totalPages) hasMore = false
         else page++
@@ -433,7 +444,11 @@ router.post('/sync-since', async (req, res) => {
       }
       perPass[pass.name] = passCount
     }
-  } finally { db.endBulk?.() }
+  } catch (err) {
+    try { db.run('INSERT INTO sierra_sync_log (sync_type, errors) VALUES (?,?)', ['backfill_since_error', err.message]) } catch {}
+    return res.status(502).json({ success: false, error: err.message, since: sinceInput, added, updated, unique_leads: seen.size, perPass,
+      note: 'Pages before the error were saved. Re-run the same date to finish; re-processing a lead is harmless.' })
+  } finally { syncSinceRunning = false }
   db.run('INSERT INTO sierra_sync_log (sync_type, leads_synced, leads_added, leads_updated) VALUES (?,?,?,?)',
     ['backfill_since', seen.size, added, updated])
   res.json({ success: true, since: sinceInput, added, updated, unique_leads: seen.size, perPass })

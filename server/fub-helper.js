@@ -6,6 +6,8 @@
 // (set via POST /api/fub/config). It is never stored in source control.
 // =====================================================================
 import { getSetting } from './database.js'
+// Every FUB request has a timeout; only GETs are retried, honouring Retry-After (outbound-fetch.js).
+import { fetchWithTimeout } from './outbound-fetch.js'
 
 const FUB_API_URL = 'https://api.followupboss.com/v1'
 
@@ -28,7 +30,7 @@ export async function fubGet(endpoint, params = {}) {
   if (!auth) throw new Error('Follow Up Boss API key not configured')
   const url = new URL(`${FUB_API_URL}${endpoint}`)
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
-  const resp = await fetch(url.toString(), {
+  const resp = await fetchWithTimeout(url.toString(), {
     headers: {
       'Authorization': auth,
       'Content-Type': 'application/json',
@@ -57,7 +59,7 @@ export async function fubGet(endpoint, params = {}) {
 export async function fubPut(endpoint, body) {
   const auth = authHeader()
   if (!auth) throw new Error('Follow Up Boss API key not configured')
-  const resp = await fetch(`${FUB_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${FUB_API_URL}${endpoint}`, {
     method: 'PUT',
     headers: { 'Authorization': auth, 'Content-Type': 'application/json', 'X-System': 'MattSmithTeamHub' },
     body: JSON.stringify(body),
@@ -87,7 +89,7 @@ export async function fubPut(endpoint, body) {
 export async function fubPost(endpoint, body) {
   const auth = authHeader()
   if (!auth) throw new Error('Follow Up Boss API key not configured')
-  const resp = await fetch(`${FUB_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${FUB_API_URL}${endpoint}`, {
     method: 'POST',
     headers: { 'Authorization': auth, 'Content-Type': 'application/json', 'X-System': 'MattSmithTeamHub' },
     body: JSON.stringify(body),

@@ -2,6 +2,8 @@
 import db from './database.js'
 import { stopSequencesForClient, isStopStatus } from './lead-sequences.js'
 import { tidyName, tidyPlace } from './routes/email.js'
+// Every Sierra request has a timeout; only GETs are retried (outbound-fetch.js).
+import { fetchWithTimeout } from './outbound-fetch.js'
 
 const n = (v) => v === undefined || v === '' ? null : v
 
@@ -340,7 +342,7 @@ const SIERRA_API_URL = 'https://api.sierrainteractivedev.com'
 export async function sierraGet(endpoint, params = {}) {
   const url = new URL(`${SIERRA_API_URL}${endpoint}`)
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v))
-  const resp = await fetch(url.toString(), {
+  const resp = await fetchWithTimeout(url.toString(), {
     headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': SIERRA_API_KEY }
   })
   if (!resp.ok) {
@@ -355,7 +357,7 @@ export async function sierraGet(endpoint, params = {}) {
 }
 
 export async function sierraPost(endpoint, data) {
-  const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${SIERRA_API_URL}${endpoint}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': SIERRA_API_KEY },
     body: JSON.stringify(data),
@@ -369,7 +371,7 @@ export async function sierraPost(endpoint, data) {
 }
 
 export async function sierraPut(endpoint, data) {
-  const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${SIERRA_API_URL}${endpoint}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'Sierra-ApiKey': SIERRA_API_KEY },
     body: JSON.stringify(data),
@@ -383,7 +385,7 @@ export async function sierraPut(endpoint, data) {
 }
 
 export async function sierraDelete(endpoint) {
-  const resp = await fetch(`${SIERRA_API_URL}${endpoint}`, {
+  const resp = await fetchWithTimeout(`${SIERRA_API_URL}${endpoint}`, {
     method: 'DELETE',
     headers: { 'Sierra-ApiKey': SIERRA_API_KEY },
   })
