@@ -1,6 +1,6 @@
 import { Router } from 'express'
-import db, { withTransaction } from '../database.js'
-import { processLead, sierraGet, sierraPost, sierraPut, sierraDelete } from '../sierra-helper.js'
+import db from '../database.js'
+import { processLead, processLeadPage, sierraGet, sierraPost, sierraPut, sierraDelete } from '../sierra-helper.js'
 
 // Map hub status (lowercase_with_underscores) → Sierra status (PascalCase, no spaces)
 const HUB_TO_SIERRA_STATUS = {
@@ -411,6 +411,7 @@ router.post('/sync-since', async (req, res) => {
   let added = 0, updated = 0
   const perPass = {}
   const seen = new Set()
+  const skipped = new Set()   // leads the database refused; each is also in failed_jobs
   // One short transaction per page (P0-1, 2026-12-02). This used to hold ONE
   // transaction across up to 1,000 awaited API calls; every unrelated write made
   // meanwhile (inbound texts and emails included) joined it and was lost if the
@@ -429,14 +430,12 @@ router.post('/sync-since', async (req, res) => {
         const leads = rd.leads || []
         if (!Array.isArray(leads)) throw new Error('Sierra /leads/find returned no leads array')
         if (!leads.length) break
-        withTransaction(() => {
-          for (const lead of leads) {
-            const r = processLead(lead)
-            if (r === 'added') added++
-            else if (r === 'updated') updated++
-            if (r) { seen.add(String(lead.id)); passCount++ }
-          }
-        })
+        // Per-lead savepoints: a lead the database refuses is skipped and recorded in
+        // failed_jobs instead of failing the page and the whole backfill.
+        const p = processLeadPage(leads)
+        added += p.added; updated += p.updated; passCount += p.total
+        for (const id of p.ids) seen.add(id)
+        for (const id of p.skipped) skipped.add(id)
         const totalPages = rd.totalPages || 1
         if (page >= totalPages) hasMore = false
         else page++
@@ -446,12 +445,12 @@ router.post('/sync-since', async (req, res) => {
     }
   } catch (err) {
     try { db.run('INSERT INTO sierra_sync_log (sync_type, errors) VALUES (?,?)', ['backfill_since_error', err.message]) } catch {}
-    return res.status(502).json({ success: false, error: err.message, since: sinceInput, added, updated, unique_leads: seen.size, perPass,
+    return res.status(502).json({ success: false, error: err.message, since: sinceInput, added, updated, unique_leads: seen.size, perPass, skipped: [...skipped],
       note: 'Pages before the error were saved. Re-run the same date to finish; re-processing a lead is harmless.' })
   } finally { syncSinceRunning = false }
   db.run('INSERT INTO sierra_sync_log (sync_type, leads_synced, leads_added, leads_updated) VALUES (?,?,?,?)',
     ['backfill_since', seen.size, added, updated])
-  res.json({ success: true, since: sinceInput, added, updated, unique_leads: seen.size, perPass })
+  res.json({ success: true, since: sinceInput, added, updated, unique_leads: seen.size, perPass, skipped: [...skipped] })
 })
 
 // =============================================================

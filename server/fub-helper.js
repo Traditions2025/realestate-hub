@@ -25,7 +25,10 @@ function authHeader() {
   return 'Basic ' + Buffer.from(key + ':').toString('base64')
 }
 
-export async function fubGet(endpoint, params = {}) {
+// fetchOpts: { retries, deadlineMs, ... } for outbound-fetch.js. fubGet already retries
+// 429/5xx itself, so a caller must NOT wrap it in a second retry loop; a caller with a
+// person waiting passes { deadlineMs } instead.
+export async function fubGet(endpoint, params = {}, fetchOpts = {}) {
   const auth = authHeader()
   if (!auth) throw new Error('Follow Up Boss API key not configured')
   const url = new URL(`${FUB_API_URL}${endpoint}`)
@@ -37,7 +40,7 @@ export async function fubGet(endpoint, params = {}) {
       // X-System identifies this integration in FUB's logs (courtesy header).
       'X-System': 'MattSmithTeamHub',
     },
-  })
+  }, fetchOpts)
   if (!resp.ok) {
     let body = ''
     try { body = (await resp.text()).slice(0, 300) } catch {}

@@ -207,11 +207,8 @@ export function buildPropertyCards(clientId, max = 5) {
 export async function buildPropertyCardsLive(client, max = 5) {
   if (!client?.fub_person_id || !fubConfigured()) return buildPropertyCards(client?.id, max)
   try {
-    let data = null
-    for (let i = 0; i < 3; i++) {
-      try { data = await fubGet('/events', { personId: client.fub_person_id, limit: 100, sort: '-created' }); break }
-      catch (err) { if (err && err.status === 429 && i < 2) { await new Promise(r => setTimeout(r, 1200 * (i + 1))); continue } throw err }
-    }
+    // One layer of retries only: fubGet already retries a 429 itself; 10 s cap overall.
+    const data = await fubGet('/events', { personId: client.fub_person_id, limit: 100, sort: '-created' }, { deadlineMs: 10_000 })
     const seen = new Set(); const rows = []
     for (const e of (data?.events || [])) {
       const p = e.property

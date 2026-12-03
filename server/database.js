@@ -2733,6 +2733,13 @@ export function checkDbHealth() {
 // back), so a transaction can never outlive the current turn of the event loop. Nested
 // calls become savepoints. For a sync job: fetch a page (no transaction open) ->
 // validate -> withTransaction(write that page) -> fetch the next page.
+//
+// Precisely what "cannot span an await" guarantees (here and in the beginBulk shim
+// below): no transaction survives into a LATER turn of the event loop, so no network
+// I/O, timer or incoming request can run while one is open. It does NOT cover
+// microtasks: an `await` on an already-resolved promise continues in the same turn,
+// and other already-queued promise callbacks may run (and write) in between. Those
+// writes commit together a moment later; nothing waits on I/O inside the window.
 export function withTransaction(fn) {
   if (typeof fn !== 'function') throw new TypeError('withTransaction(fn): fn must be a function')
   if (fn.constructor?.name === 'AsyncFunction') {
@@ -2756,27 +2763,54 @@ export function inTransaction() { return !!db?._raw?.inTransaction }
 //     stack. Worst case is a batch committed in two parts, never a transaction held for
 //     minutes that sweeps up and then loses other requests' writes.
 //   - It only ever COMMITs a transaction it began itself. Inside withTransaction (or any
-//     open transaction) it does nothing, so a stray or doubled endBulk() can no longer
-//     commit, or roll back, somebody else's transaction through the shared counter.
+//     open transaction) it does nothing and keeps no count, so a stray or doubled
+//     endBulk() can no longer commit, or roll back, somebody else's transaction through
+//     the shared counter, and a throw inside the outer transaction cannot leave the
+//     counter stuck (which used to turn every later batch into row-by-row commits).
+//   - A failed COMMIT is no longer swallowed: the batch is rolled back (SQLite gives no
+//     other choice here), and the loss is logged with both call sites and recorded in
+//     failed_jobs (kind 'db_commit') so it shows on the admin failures panel.
 let _bulkOwnsTxn = false
 let _bulkOpenedAt = ''
+// The lock that made the COMMIT fail is usually still there, so the failure row is
+// written without waiting on it (busy_timeout 0) and retried a few times on a timer.
+function _recordCommitFailure(where, message, triesLeft = 4) {
+  const raw = db._raw
+  const prev = raw.pragma('busy_timeout', { simple: true })
+  let ok = false
+  try {
+    raw.pragma('busy_timeout = 0')
+    raw.prepare("INSERT INTO failed_jobs (kind, ref, summary, last_error) VALUES ('db_commit', ?, ?, ?)")
+      .run(where, 'A batch of database writes could not be committed and was rolled back', message)
+    ok = true
+  } catch {} finally { try { raw.pragma(`busy_timeout = ${Number(prev) || 0}`) } catch {} }
+  if (!ok && triesLeft > 1) setTimeout(() => _recordCommitFailure(where, message, triesLeft - 1), 1000).unref?.()
+}
+function _commitBulk(commitSite) {
+  try { db._raw.exec('COMMIT'); return }
+  catch (err) {
+    console.error(`[db] COMMIT failed for a beginBulk() batch; its writes were rolled back and are LOST: ${err.message}\nBatch opened at: ${_bulkOpenedAt}\nCommit attempted at: ${commitSite}`)
+    try { db._raw.exec('ROLLBACK') } catch {}
+    const where = String(_bulkOpenedAt).split('\n').slice(2, 3).join('').trim().slice(0, 200) || null
+    _recordCommitFailure(where, String(err.message).slice(0, 600))
+  }
+}
 function _commitLeakedBulk() {
   if (_bulkDepth === 0 || !_bulkOwnsTxn) return
   console.error('[db] beginBulk() batch still open at the end of its synchronous turn (an await inside bulk mode?) - committed now. Use withTransaction(). Opened at:', _bulkOpenedAt)
   _bulkDepth = 0
   _bulkOwnsTxn = false
-  try { db._raw.exec('COMMIT') } catch { try { db._raw.exec('ROLLBACK') } catch {} }
+  _commitBulk('end of the turn (leak guard)')
 }
 export function beginBulk() {
   if (_bulkDepth === 0) {
+    // Somebody else's transaction is open (withTransaction, or raw SQL): our writes are
+    // already batched inside it. Keep no count, so nothing can get stuck.
+    if (db._raw.inTransaction) return
     _bulkOwnsTxn = false
-    if (!db._raw.inTransaction) {
-      try { db._raw.exec('BEGIN'); _bulkOwnsTxn = true } catch {}
-    }
-    if (_bulkOwnsTxn) {
-      _bulkOpenedAt = new Error('beginBulk').stack
-      process.nextTick(_commitLeakedBulk)
-    }
+    try { db._raw.exec('BEGIN'); _bulkOwnsTxn = true } catch { return }
+    _bulkOpenedAt = new Error('beginBulk').stack
+    process.nextTick(_commitLeakedBulk)
   }
   _bulkDepth++
 }
@@ -2785,8 +2819,7 @@ export function endBulk() {
     _bulkDepth--
     if (_bulkDepth === 0 && _bulkOwnsTxn) {
       _bulkOwnsTxn = false
-      try { db._raw.exec('COMMIT') }
-      catch { try { db._raw.exec('ROLLBACK') } catch {} }
+      _commitBulk(new Error('endBulk').stack)
     }
   }
 }

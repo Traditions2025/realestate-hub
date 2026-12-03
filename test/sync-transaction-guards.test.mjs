@@ -272,7 +272,10 @@ test('FUB activity: an error mid-scan keeps the committed pages; the resume skip
   await sched.syncFubActivityIncremental()
   assert.equal(fubRows(1201, 1300).n, 100, 'page 1 committed')
   assert.equal(db.getSetting('fub_last_event_id'), '1000', 'cursor not advanced')
-  assert.deepEqual(JSON.parse(db.getSetting('fub_activity_scan')), { high: 1300, low: 1201 })
+  const [seg, ...rest] = JSON.parse(db.getSetting('fub_activity_scan'))
+  assert.deepEqual({ high: seg.high, low: seg.low }, { high: 1300, low: 1201 }, 'done segment committed with its page')
+  assert.match(seg.resume, /next=2$/, 'and the link that continues below it')
+  assert.deepEqual(rest, [])
 
   // Ten new events arrived on top in the meantime.
   const f2 = fubFeed(range(1000, 1310))

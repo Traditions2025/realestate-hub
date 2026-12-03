@@ -2179,15 +2179,10 @@ async function start() {
       const { fubGet, fubConfigured } = await import('./fub-helper.js')
       let data = null
       if (fubConfigured()) {
-        try {
-          for (let attempt = 0; attempt < 3; attempt++) {
-            try { data = await fubGet('/events', { personId: client.fub_person_id, limit: 100, sort: '-created' }); break }
-            catch (err) {
-              if (err && err.status === 429 && attempt < 2) { await new Promise(r => setTimeout(r, 1200 * (attempt + 1))); continue }
-              throw err
-            }
-          }
-        } catch { data = null }  // fall through to cache
+        // One layer of retries only: fubGet already retries a 429 itself. A person is
+        // waiting on this, so the whole attempt (retries included) is capped at 10 s.
+        try { data = await fubGet('/events', { personId: client.fub_person_id, limit: 100, sort: '-created' }, { deadlineMs: 10_000 }) }
+        catch { data = null }  // fall through to cache
       }
       for (const e of (data?.events || [])) {
         const p = e.property

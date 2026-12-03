@@ -88,12 +88,19 @@ for (const job of ['sierra-incremental', 'watch-sweep', 'sierra-sync-since', 'fu
     // No transaction may be open while the job waits on the network.
     assert.match(crash.ready, /inTransaction=false/, `a transaction was held open across the network await: ${crash.ready}`)
     assert.equal(page1, job === 'fub-activity' ? 5 : 2, 'page 1 of the sync was committed before page 2 was requested')
+    // The beginBulk() shim's leak guard would ALSO keep the inbound text (it commits an
+    // open batch at the end of the turn), which would let a job that still wraps its
+    // pages in beginBulk pass the checks above. The job must not rely on it: the guard's
+    // warning may never appear.
+    const LEAK = /beginBulk\(\) batch still open/
+    assert.doesNotMatch(crash.err, LEAK, `${job} still holds a beginBulk() batch across an await (leak guard fired)`)
 
     // Resume in a fresh process: every page answers this time.
     const resume = await runChild(dir, job, 'resume')
     assert.equal(resume.code, 0, `resumed sync exited cleanly\n${resume.out}\n${resume.err}`)
     assert.ok(resume.result, resume.out)
     assert.equal(resume.result.inTransaction, false, 'no transaction is left open after the sync')
+    assert.doesNotMatch(resume.err, LEAK, `${job} still holds a beginBulk() batch across an await (leak guard fired)`)
     // Nothing was sent: every request was a read, and none went to a messaging provider.
     // (The incremental run also reads the FSBO master Google Sheet - a GET, refused by the
     // fake network like everything else that is not Sierra/FUB.)
