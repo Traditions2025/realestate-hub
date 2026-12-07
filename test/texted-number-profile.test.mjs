@@ -200,3 +200,27 @@ test('review S4: a stored phone with trailing text is still matched, no duplicat
   assert.equal(r.results[0].client_id, id)
   assert.equal(r.results[0].profile_created, false)
 })
+
+test('re-review R1: a Home Value form promotes the auto Junk profile and saves the form\'s email', async () => {
+  const r = await send([{ phone: '3195550255' }])
+  const cid = r.results[0].client_id
+  assert.equal(db.get('SELECT email FROM clients WHERE id = ?', [cid]).email ?? null, null)
+  const { handleHomeValueSubmission } = await import('../server/home-value-intake.js')
+  await handleHomeValueSubmission({ email: 'test-account@example.com', name: 'Test Account', first_name: 'Test', last_name: 'Account', phone: '(319) 555-0255', address: '1 Test St', submission_id: 'HV-TEST-' + Date.now() }, { recordOnly: true })
+  const c = db.get('SELECT status, first_name, last_name, email FROM clients WHERE id = ?', [cid])
+  assert.equal(c.status, 'new')
+  assert.deepEqual([c.first_name, c.last_name], ['Test', 'Account'])
+  assert.equal(c.email, 'test-account@example.com', 'the Day 0 reply needs an address')
+})
+
+test('review S5: if creating the profile fails after the text was sent, the text is still logged (under UNKNOWN)', async () => {
+  const orig = db.run
+  db.run = (sql, p) => { if (/^INSERT INTO clients \(first_name, last_name, phone, type, status, source, notes/.test(String(sql))) throw new Error('simulated failure'); return orig(sql, p) }
+  let r
+  try { r = await send([{ phone: '3195550266' }]) } finally { db.run = orig }
+  assert.equal(r.sent, 1, 'the text went out')
+  assert.equal(r.results[0].client_id, null)
+  assert.equal(db.get("SELECT COUNT(*) n FROM communications WHERE thread_key = 'u_3195550266' AND client_id IS NULL AND direction = 'outgoing'").n, 1, 'and its record was kept')
+  await new Promise(res => setTimeout(res, 50))
+  assert.ok(db.get("SELECT COUNT(*) n FROM failed_jobs WHERE kind = 'inbox' AND ref = 'auto-profile'").n >= 1, 'the failure is on the admin list')
+})

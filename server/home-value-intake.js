@@ -239,8 +239,14 @@ export async function handleHomeValueSubmission(sub, { submittedAt = nowIso(), d
   if (client && !dryRun) {
     try {
       const { promoteAutoJunkProfile } = await import('./auto-profile.js')
-      const parts = String(sub.name || '').trim().split(/\s+/).filter(Boolean)
-      if (promoteAutoJunkProfile(client.id, { first: parts[0], last: parts.slice(1).join(' ') })) client = db.get('SELECT * FROM clients WHERE id = ?', [client.id])
+      const parts = String(sub.first_name || sub.name || '').trim().split(/\s+/).filter(Boolean)
+      const first = sub.first_name || parts[0], last = sub.last_name || parts.slice(1).join(' ')
+      if (promoteAutoJunkProfile(client.id, { first, last })) {
+        // These profiles almost never have an email yet; without the form's, the seller's
+        // Day 0 reply below has nowhere to go (re-review R1). Fill it only if empty.
+        if (sub.email) db.run("UPDATE clients SET email = ? WHERE id = ? AND (email IS NULL OR email = '')", [sub.email, client.id])
+        client = db.get('SELECT * FROM clients WHERE id = ?', [client.id])
+      }
     } catch {}
   }
   let created = false
