@@ -1396,7 +1396,9 @@ function UnknownPane({ sel, onClose, onLinked }) {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ channel: 'text', phones: [{ phone: sel.phone }], body: text }),
       }).then(r => r.json())
-      if (d.sent) { setReply(''); load() }
+      // The first text to a number with no profile creates one in Junk (server, 2026-12-07):
+      // open that profile's conversation, as "+ Create lead" does, so View profile works.
+      if (d.sent) { setReply(''); const cid = d.results?.[0]?.client_id; if (cid) onLinked(cid); else load() }
       else notify(d.results?.[0]?.error || d.error || 'Text failed')
     } catch (e) { notify('Text failed: ' + e.message) } finally { setSending(false) }
   }

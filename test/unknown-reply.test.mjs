@@ -27,8 +27,11 @@ const paneBody = pane.slice(0, pane.indexOf('\nfunction '))
 test('the unknown thread key is u_<phone10> on both the read and the write', () => {
   assert.match(inboxSrv, /const unknownKey = \(phone\) => \{ const k = phoneKey\(phone\); return k \? 'u_' \+ k : null \}/)
   const send = inboxSrv.slice(inboxSrv.indexOf("for (const rp of rawPhones)"))
-  assert.match(send.slice(0, 2500), /known \? `c\$\{known\.id\}_text` : `u_\$\{p10\}`/,
-    'an unmatched raw-phone send must file under the same u_<phone10> thread')
+  // Since 2026-12-07 a sent text to a number with no profile creates a Junk profile and files
+  // the text on it (test/texted-number-profile.test.mjs); u_<phone10> remains the fallback
+  // when no profile could be made, and is still the key /unknown-thread reads.
+  assert.match(send.slice(0, 3200), /target \? `c\$\{target\.id\}_text` : `u_\$\{p10\}`/,
+    'a raw-phone send files under the profile, or the same u_<phone10> thread if there is none')
 })
 
 test('/unknown-thread reads exactly those rows', () => {
@@ -72,7 +75,7 @@ test('a failed send surfaces the server reason, not a generic error', () => {
     'the STOP / undeliverable explanation is per-recipient and is the useful part')
 })
 
-test('the reply is cleared and the thread reloaded only on success', () => {
+test('the reply is cleared, and the profile (or the thread) opened, only on success', () => {
   const s = paneBody.slice(paneBody.indexOf('const sendReply'))
-  assert.match(s, /if \(d\.sent\) \{ setReply\(''\); load\(\) \}/)
+  assert.match(s, /if \(d\.sent\) \{ setReply\(''\); const cid = d\.results\?\.\[0\]\?\.client_id; if \(cid\) onLinked\(cid\); else load\(\) \}/)
 })

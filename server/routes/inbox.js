@@ -171,6 +171,33 @@ export function relinkUnknownThread(key, clientId, name) {
   return rows.length
 }
 
+// TEXTING A NUMBER WITH NO PROFILE CREATES ONE, IN JUNK (John, 2026-12-07).
+// Inspectors, lenders, the other agent: the team texts them by number from the Inbox, and the
+// conversation used to sit under "UNKNOWN" with nowhere to put a name or an email. Now the
+// first text sent to such a number creates a profile with status 'junk' (so it stays out of
+// AI follow-up, campaigns, smart lists and the dashboard queues, which all exclude junk), files
+// the text on it, and pulls in any earlier unattached messages with that number. "View profile"
+// then works, and a name or email can be added. Only a SENT text creates a profile: an
+// unknown number that merely texts us stays under UNKNOWN (spam would otherwise fill the CRM).
+// The number is checked again here, right before inserting, so two quick sends cannot make two
+// profiles. Inserted directly, like /unknown/create-lead: no automation events fire.
+export function createProfileForTextedNumber(phone, name) {
+  const p10 = phoneKey(phone)
+  if (!p10) return null
+  const existing = db.all("SELECT id, first_name, last_name, phone, alt_phones FROM clients WHERE merged_into IS NULL AND (phone LIKE ? OR alt_phones LIKE ?)", ['%' + p10.slice(-4), '%' + p10.slice(-4) + '%'])
+    .find(c => phoneKey(c.phone) === p10 || String(c.alt_phones || '').split(',').some(x => phoneKey(x.trim()) === p10))
+  if (existing) return { ...existing, created: false }
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean)
+  const looksLikePhone = parts.length > 0 && phoneKey(parts.join('')) === p10
+  const first = (!looksLikePhone && parts[0]) || 'Unknown'
+  const last = (!looksLikePhone && parts.slice(1).join(' ')) || fmtPhone(p10)
+  const now = new Date().toISOString()
+  const id = db.run("INSERT INTO clients (first_name, last_name, phone, type, status, source, notes, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+    [first, last, phone, 'buyer', 'junk', 'Texted by number (Hub)', `Profile created automatically when the team texted ${fmtPhone(p10)} from the Hub Inbox. Status Junk: not a lead. Add a name or email, or change the status if this is a real lead.`, now, now]).lastInsertRowid
+  relinkUnknownThread('u_' + p10, id, `${first} ${last}`.trim())
+  return { id, first_name: first, last_name: last, phone, created: true }
+}
+
 // Email John when an UNKNOWN number (not yet a client) texts the Hub, so an
 // inbound lead is never missed. Uses the same notify inbox as matched texts.
 async function notifyUnknownInbound(fromPhone, body) {
@@ -1438,16 +1465,21 @@ router.post('/send', async (req, res) => {
       }
       try {
         const r = await sendSms(rp.phone, outText, { statusCallback: hub + '/api/inbox/twilio-status', mediaUrls: media })
-        const name = known ? (`${known.first_name || ''} ${known.last_name || ''}`.trim() || fmtPhone(rp.phone)) : (rp.name || fmtPhone(rp.phone))
+        // No profile for this number: create one in Junk now that we have texted them (see
+        // createProfileForTextedNumber). Only after a successful send, so a failed text never
+        // leaves an empty profile behind.
+        let target = known, created = false
+        if (!target && p10) { const made = createProfileForTextedNumber(rp.phone, rp.name); if (made) { target = made; created = !!made.created } }
+        const name = target ? (`${target.first_name || ''} ${target.last_name || ''}`.trim() || fmtPhone(rp.phone)) : (rp.name || fmtPhone(rp.phone))
         db.run(`INSERT INTO communications (channel, direction, client_id, contact_name, from_addr, to_addr, preview, body, external_id, thread_key, status, has_attachment, media_url, delivery_status, agent, sent_by_type, occurred_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          ['text', 'outgoing', known ? known.id : null, name, r.from || '', rp.phone, (outText || `[${media.length} photo]`).slice(0, 160), outText, 'twilio_' + r.sid, known ? `c${known.id}_text` : `u_${p10}`, 'read', media.length ? 1 : 0, media.length ? JSON.stringify(media.map(u => ({ url: u, type: 'image' }))) : null, r.status || 'queued', req.body?.agent || null, 'human', nowIso()])
+          ['text', 'outgoing', target ? target.id : null, name, r.from || '', rp.phone, (outText || `[${media.length} photo]`).slice(0, 160), outText, 'twilio_' + r.sid, target ? `c${target.id}_text` : `u_${p10}`, 'read', media.length ? 1 : 0, media.length ? JSON.stringify(media.map(u => ({ url: u, type: 'image' }))) : null, r.status || 'queued', req.body?.agent || null, 'human', nowIso()])
         // A human texting an AI-managed lead means the AI stands down, same as any other
         // send to that person. Reaching them by number instead of by record changes nothing.
         if (known && db.get('SELECT client_id FROM ai_lead_state WHERE client_id=?', [known.id])) {
           try { const { humanTakeover } = await import('../ai-followup/state.js'); humanTakeover(known.id, 'agent sent a text') } catch {}
         }
-        results.push({ phone: rp.phone, ok: true, client_id: known ? known.id : null, matched: !!known })
+        results.push({ phone: rp.phone, ok: true, client_id: target ? target.id : null, matched: !!known, profile_created: created })
       } catch (e) { results.push({ phone: rp.phone, ok: false, error: e.message }) }
     }
     return res.json({ sent: results.filter(r => r.ok).length, results })
