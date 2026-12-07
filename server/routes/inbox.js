@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { AUTO_PROFILE_SOURCE, isTeamOrHubNumber } from '../auto-profile.js'
 import Busboy from 'busboy'
 import { createWriteStream, mkdirSync, unlinkSync } from 'fs'
 import { join, dirname } from 'path'
@@ -179,21 +180,33 @@ export function relinkUnknownThread(key, clientId, name) {
 // the text on it, and pulls in any earlier unattached messages with that number. "View profile"
 // then works, and a name or email can be added. Only a SENT text creates a profile: an
 // unknown number that merely texts us stays under UNKNOWN (spam would otherwise fill the CRM).
+//
+// After the independent review (2026-12-07):
+//   - only when WE started the conversation: if the stranger texted or called first, they may
+//     be a real lead, so the thread stays under UNKNOWN with "+ Create lead" (returns null);
+//   - never for a teammate or one of the Hub's own numbers (server/auto-profile.js);
+//   - automations never enroll Junk / Do Not Contact people (routes/automations.js), so the
+//     new profile gets no automated texts, emails, tasks or assignments; a later lead form for
+//     the same person promotes it to 'new' (lead-intake.js, home-value-intake.js);
+//   - the number match uses '%last4%' so a stored phone with trailing text is still found.
 // The number is checked again here, right before inserting, so two quick sends cannot make two
-// profiles. Inserted directly, like /unknown/create-lead: no automation events fire.
+// profiles.
 export function createProfileForTextedNumber(phone, name) {
   const p10 = phoneKey(phone)
   if (!p10) return null
-  const existing = db.all("SELECT id, first_name, last_name, phone, alt_phones FROM clients WHERE merged_into IS NULL AND (phone LIKE ? OR alt_phones LIKE ?)", ['%' + p10.slice(-4), '%' + p10.slice(-4) + '%'])
+  const existing = db.all("SELECT id, first_name, last_name, phone, alt_phones FROM clients WHERE merged_into IS NULL AND (phone LIKE ? OR alt_phones LIKE ?)", ['%' + p10.slice(-4) + '%', '%' + p10.slice(-4) + '%'])
     .find(c => phoneKey(c.phone) === p10 || String(c.alt_phones || '').split(',').some(x => phoneKey(x.trim()) === p10))
   if (existing) return { ...existing, created: false }
+  if (isTeamOrHubNumber(p10)) return null
+  const firstMsg = db.get('SELECT direction FROM communications WHERE thread_key = ? AND client_id IS NULL ORDER BY occurred_at ASC, id ASC LIMIT 1', ['u_' + p10])
+  if (firstMsg && firstMsg.direction === 'incoming') return null
   const parts = String(name || '').trim().split(/\s+/).filter(Boolean)
   const looksLikePhone = parts.length > 0 && phoneKey(parts.join('')) === p10
   const first = (!looksLikePhone && parts[0]) || 'Unknown'
   const last = (!looksLikePhone && parts.slice(1).join(' ')) || fmtPhone(p10)
   const now = new Date().toISOString()
   const id = db.run("INSERT INTO clients (first_name, last_name, phone, type, status, source, notes, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-    [first, last, phone, 'buyer', 'junk', 'Texted by number (Hub)', `Profile created automatically when the team texted ${fmtPhone(p10)} from the Hub Inbox. Status Junk: not a lead. Add a name or email, or change the status if this is a real lead.`, now, now]).lastInsertRowid
+    [first, last, phone, 'buyer', 'junk', AUTO_PROFILE_SOURCE, `Profile created automatically when the team texted ${fmtPhone(p10)} from the Hub Inbox. Status Junk: not a lead. Add a name or email, or change the status if this is a real lead.`, now, now]).lastInsertRowid
   relinkUnknownThread('u_' + p10, id, `${first} ${last}`.trim())
   return { id, first_name: first, last_name: last, phone, created: true }
 }
@@ -1469,7 +1482,15 @@ router.post('/send', async (req, res) => {
         // createProfileForTextedNumber). Only after a successful send, so a failed text never
         // leaves an empty profile behind.
         let target = known, created = false
-        if (!target && p10) { const made = createProfileForTextedNumber(rp.phone, rp.name); if (made) { target = made; created = !!made.created } }
+        // The text is already sent: a failure here must never lose its record, so it falls back
+        // to the UNKNOWN thread exactly as before and is put on the failures list.
+        if (!target && p10) {
+          try { const made = createProfileForTextedNumber(rp.phone, rp.name); if (made) { target = made; created = !!made.created } }
+          catch (pe) {
+            console.error('[inbox] auto profile for texted number failed:', pe.message)
+            import('../failures.js').then(m => m.recordFailure('inbox', { ref: 'auto-profile', summary: 'Could not create a profile for a texted number (text was sent and logged under Unknown)', error: pe.message })).catch(() => {})
+          }
+        }
         const name = target ? (`${target.first_name || ''} ${target.last_name || ''}`.trim() || fmtPhone(rp.phone)) : (rp.name || fmtPhone(rp.phone))
         db.run(`INSERT INTO communications (channel, direction, client_id, contact_name, from_addr, to_addr, preview, body, external_id, thread_key, status, has_attachment, media_url, delivery_status, agent, sent_by_type, occurred_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,

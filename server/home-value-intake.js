@@ -183,7 +183,7 @@ function findLead(sub) {
   }
   const p = d10(sub.phone)
   if (p.length === 10) {
-    const cands = db.all("SELECT * FROM clients WHERE merged_into IS NULL AND phone LIKE ?", ['%' + p.slice(-4)])
+    const cands = db.all("SELECT * FROM clients WHERE merged_into IS NULL AND phone LIKE ?", ['%' + p.slice(-4) + '%'])
     const hit = cands.find(c => d10(c.phone) === p)
     if (hit) return hit
   }
@@ -234,6 +234,15 @@ export async function handleHomeValueSubmission(sub, { submittedAt = nowIso(), d
   const key = stableKey || legacyKey
 
   let client = findLead(sub)
+  // A profile the Hub made by itself when the team texted this number (status Junk) is a lead
+  // after all: promote it before anything below reads its status (2026-12-07).
+  if (client && !dryRun) {
+    try {
+      const { promoteAutoJunkProfile } = await import('./auto-profile.js')
+      const parts = String(sub.name || '').trim().split(/\s+/).filter(Boolean)
+      if (promoteAutoJunkProfile(client.id, { first: parts[0], last: parts.slice(1).join(' ') })) client = db.get('SELECT * FROM clients WHERE id = ?', [client.id])
+    } catch {}
+  }
   let created = false
   if (!client) {
     if (dryRun) return { would_create: sub.name, email: sub.email, address: sub.address }

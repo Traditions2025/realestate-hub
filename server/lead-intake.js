@@ -5,6 +5,7 @@
 // lead to the AI fresh lane for the ~5-minute first text.
 import db from './database.js'
 import { prependNote as prependClientNote } from './client-notes.js'
+import { promoteAutoJunkProfile } from './auto-profile.js'
 
 const nowIso = () => new Date().toISOString()
 function logActivity(action, entityType, entityId, details) {
@@ -109,6 +110,9 @@ export function ingestFbLead({ first = '', last = '', email = null, phone = null
   let cid
   if (existing) {
     cid = existing.id
+    // A profile the Hub made by itself when the team texted this number (status Junk) is a
+    // lead after all now that they came in through a form: promote it (2026-12-07).
+    try { promoteAutoJunkProfile(cid, { first, last }) } catch {}
     let tags = []; try { tags = JSON.parse(existing.tags || '[]') } catch {}
     if (!tags.includes(tag)) tags.push(tag)
     // This used to APPEND, so an intake note landed at the bottom of a profile while

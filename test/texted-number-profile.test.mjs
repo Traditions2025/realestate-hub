@@ -67,14 +67,17 @@ test('the first text to a number with no profile creates one in Junk and files t
   assert.equal(m.thread_key, `c${c.id}_text`)
 })
 
-test('earlier unattached messages with that number move onto the new profile', async () => {
+test('earlier unattached messages with that number move onto the new profile (we texted first, they replied)', async () => {
   const p = '3195550122'
-  db.run("INSERT INTO communications (channel, direction, client_id, from_addr, to_addr, preview, body, external_id, thread_key, status, occurred_at) VALUES ('text','incoming',NULL,?,?,?,?,?,?, 'read', ?)",
-    ['+1' + p, '+13195550100', 'Will do. Thanks.', 'Will do. Thanks.', 'twilio_TESTIN' + Date.now(), 'u_' + p, new Date(Date.now() - 86400000).toISOString()])
+  const ins = (dir, from, to, text, ago) => db.run("INSERT INTO communications (channel, direction, client_id, from_addr, to_addr, preview, body, external_id, thread_key, status, occurred_at) VALUES ('text',?,NULL,?,?,?,?,?,?, 'read', ?)",
+    [dir, from, to, text, text, 'twilio_TEST' + dir + Date.now() + Math.random(), 'u_' + p, new Date(Date.now() - ago).toISOString()])
+  ins('outgoing', '+13195550100', '+1' + p, 'Hi, this is a test about the inspection', 2 * 86400000)   // before this feature
+  ins('incoming', '+1' + p, '+13195550100', 'Will do. Thanks.', 86400000)
   const r = await send([{ phone: p }])
   const cid = r.results[0].client_id
+  assert.ok(cid, JSON.stringify(r))
   assert.equal(db.get("SELECT COUNT(*) n FROM communications WHERE thread_key = ? AND client_id IS NULL", ['u_' + p]).n, 0, 'nothing left under UNKNOWN')
-  assert.equal(db.get('SELECT COUNT(*) n FROM communications WHERE client_id = ?', [cid]).n, 2, 'the earlier reply and the new text are both on the profile')
+  assert.equal(db.get('SELECT COUNT(*) n FROM communications WHERE client_id = ?', [cid]).n, 3, 'our first text, their reply and the new text are all on the profile')
 })
 
 test('a second text to the same number reuses the profile', async () => {
@@ -128,4 +131,72 @@ test('the Unknown panel opens the new profile after the first text', () => {
   const ui = fs.readFileSync(new URL('../src/pages/Inbox.jsx', import.meta.url), 'utf8')
   const pane = ui.slice(ui.indexOf('function UnknownPane'))
   assert.match(pane.slice(0, pane.indexOf('const createLead')), /const cid = d\.results\?\.\[0\]\?\.client_id; if \(cid\) onLinked\(cid\)/)
+})
+
+// ---------------------------------------------------------------- independent review findings
+test('review B1: a contact_created automation never enrolls the new Junk profile, nor gives it a task', async () => {
+  const auto = await import('../server/routes/automations.js')
+  const graph = { nodes: [
+    { id: 't', kind: 'trigger', type: 'contact_created', config: {} },
+    { id: 'a1', kind: 'action', type: 'create_task', config: { title: 'Call {{first_name}} today' } },
+  ], edges: [{ from: 't', to: 'a1', branch: null }] }
+  db.run('INSERT INTO automations (name, status, active_graph, active_version, settings) VALUES (?,?,?,?,?)', ['Test new-contact', 'active', JSON.stringify(graph), 1, '{}'])
+  await auto.automationTick()                         // first tick sets the contact cursor
+  const r = await send([{ phone: '3195550201' }])
+  const cid = r.results[0].client_id
+  assert.equal(r.results[0].profile_created, true)
+  // a real (non-junk) new client in the same tick IS enrolled: the automation itself works
+  const lead = db.run('INSERT INTO clients (first_name, last_name, type, status, phone) VALUES (?,?,?,?,?)', ['Test', 'Account', 'buyer', 'new', '+13195550202']).lastInsertRowid
+  await auto.automationTick()
+  assert.equal(db.get('SELECT COUNT(*) n FROM automation_enrollments WHERE client_id = ?', [cid]).n, 0, 'Junk is never enrolled')
+  assert.equal(db.get("SELECT COUNT(*) n FROM tasks WHERE related_type = 'client' AND related_id = ?", [cid]).n, 0)
+  assert.ok(db.get('SELECT COUNT(*) n FROM automation_enrollments WHERE client_id = ?', [lead]).n >= 1, 'a real lead still is')
+  db.run("UPDATE automations SET status = 'paused' WHERE name = 'Test new-contact'")
+})
+
+test('review B1: someone who becomes Junk after enrolling leaves before the next step', async () => {
+  assert.equal((await import('../server/routes/automations.js')).isNoAutomationStatus('Do Not Contact'), true)
+  assert.equal((await import('../server/routes/automations.js')).isNoAutomationStatus('donotcontact'), true)
+  assert.equal((await import('../server/routes/automations.js')).isNoAutomationStatus('junk'), true)
+  assert.equal((await import('../server/routes/automations.js')).isNoAutomationStatus('new'), false)
+  const src = fs.readFileSync(new URL('../server/routes/automations.js', import.meta.url), 'utf8')
+  const adv = src.slice(src.indexOf('async function advanceEnrollment'))
+  assert.ok(adv.indexOf('isNoAutomationStatus(client.status)') > 0 && adv.indexOf('isNoAutomationStatus(client.status)') < adv.indexOf('while (nodeId'), 'checked before any step runs')
+})
+
+test('review S2: when the STRANGER texted first, replying does not junk them (they may be a lead)', async () => {
+  const p = '3195550211'
+  db.run("INSERT INTO communications (channel, direction, client_id, from_addr, to_addr, preview, body, external_id, thread_key, status, occurred_at) VALUES ('text','incoming',NULL,?,?,?,?,?,?, 'unread', ?)",
+    ['+1' + p, '+13195550100', 'Is the house on Oak still for sale?', 'Is the house on Oak still for sale?', 'twilio_TESTLEAD' + Date.now(), 'u_' + p, new Date(Date.now() - 3600000).toISOString()])
+  const r = await send([{ phone: p }])
+  assert.equal(r.sent, 1)
+  assert.equal(r.results[0].client_id, null, 'no profile: the thread stays under UNKNOWN with + Create lead')
+  assert.equal(profilesFor(p).length, 0)
+  assert.equal(db.get("SELECT COUNT(*) n FROM communications WHERE thread_key = ? AND client_id IS NULL", ['u_' + p]).n, 2, 'both messages still under UNKNOWN')
+})
+
+test('review S2: a lead form for someone with an auto-made Junk profile promotes it to New with their name', async () => {
+  const r = await send([{ phone: '3195550222' }])
+  const cid = r.results[0].client_id
+  const { ingestFbLead } = await import('../server/lead-intake.js')
+  ingestFbLead({ first: 'Test', last: 'Account', phone: '3195550222', email: null, listing: 'Test listing', portal: 'Zillow' })
+  const c = db.get('SELECT status, first_name, last_name FROM clients WHERE id = ?', [cid])
+  assert.equal(c.status, 'new')
+  assert.deepEqual([c.first_name, c.last_name], ['Test', 'Account'])
+})
+
+test('review S3: texting a teammate or the Hub\'s own number never creates a client', async () => {
+  db.run('INSERT INTO team_agents (name, phone) VALUES (?, ?)', ['Test Account', '(319) 555-0233'])
+  const r = await send([{ phone: '3195550233' }])
+  assert.equal(r.results[0].client_id, null)
+  assert.equal(profilesFor('3195550233').length, 0)
+  const own = await send([{ phone: '3195550100' }])
+  assert.equal(own.results[0].client_id, null)
+})
+
+test('review S4: a stored phone with trailing text is still matched, no duplicate profile', async () => {
+  const id = db.run('INSERT INTO clients (first_name, last_name, type, status, phone) VALUES (?,?,?,?,?)', ['Test', 'Account', 'buyer', 'new', '319-555-0244 ']).lastInsertRowid
+  const r = await send([{ phone: '3195550244' }])
+  assert.equal(r.results[0].client_id, id)
+  assert.equal(r.results[0].profile_created, false)
 })

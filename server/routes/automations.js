@@ -362,7 +362,15 @@ const MESSAGING_ACTIONS = ['send_email', 'send_text', 'send_drip', 'send_propert
 function activeEnrollment(automationId, clientId) {
   return db.get("SELECT * FROM automation_enrollments WHERE automation_id=? AND client_id=? AND status IN ('active','waiting')", [automationId, clientId])
 }
+// Statuses no automation may ever touch (2026-12-07, independent review of the auto Junk
+// profile: a Junk profile was enrolled by a contact_created automation and given a task). Same
+// rule as everywhere else in the Hub: Junk / Do Not Contact outrank everything.
+const NO_AUTOMATION_STATUSES = new Set(['junk', 'donotcontact', 'trash', 'spam'])
+export const isNoAutomationStatus = (s) => NO_AUTOMATION_STATUSES.has(String(s || '').toLowerCase().replace(/[\s_-]/g, ''))
+
 function enrollClient(auto, clientId, ctx = {}) {
+  const st = db.get('SELECT status FROM clients WHERE id = ?', [clientId])
+  if (!st || isNoAutomationStatus(st.status)) return null                 // Junk / DNC: never enrolled
   const settings = parse(auto.settings, {}) || {}
   // re-entry rules
   if (activeEnrollment(auto.id, clientId)) return null                 // already in flight
@@ -396,6 +404,9 @@ async function advanceEnrollment(enr) {
   const g = parseGraph(auto.active_graph)
   const client = db.get('SELECT * FROM clients WHERE id = ?', [enr.client_id])
   if (!client) return completeEnrollment(enr, 'removed', 'contact deleted')
+  // Junk and Do Not Contact outrank every automation (2026-12-07): someone who became Junk or
+  // DNC after enrolling leaves before another step (text, email, task, Slack, assignment) runs.
+  if (isNoAutomationStatus(client.status)) return completeEnrollment(enr, 'removed', `status is ${client.status}`)
   const ctx = { automationId: auto.id, ...parse(enr.context, {}) }
 
   let nodeId = enr.current_node_id
