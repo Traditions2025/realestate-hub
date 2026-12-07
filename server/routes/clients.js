@@ -12,6 +12,7 @@ import { commSummaryReady } from '../comm-summary.js'
 import { addressKey as addressKeyOf } from './admin.js'
 import { tidyPlace } from './email.js'
 import { carryFsboDecisionToSurvivor } from '../fsbo-followup.js'
+import { toOffMarketDay } from '../off-market-date.js'
 
 const router = Router()
 
@@ -1010,7 +1011,9 @@ for (const k of Object.keys(SMART_LIST_SQL_SUMMARY)) {
 // Expired master sheet, written as-is). SQLite's date() reads only the first, so 121 of 181
 // sheet dates came back NULL and sank below everything under "newest first": December's new
 // Cancelled/Expired leads never reached the top (John, 2026-12-07). This reads both as a
-// 'YYYY-MM-DD' day, single-digit month or day included; anything else stays NULL.
+// 'YYYY-MM-DD' day, single-digit month or day included; anything else stays NULL. Every writer
+// now stores YYYY-MM-DD (off-market-date.js) and boot converts the old ones, so this is the
+// safety net for a value that arrives some other way.
 export const OFF_MARKET_DAY = `(CASE WHEN off_market_date LIKE '%/%/%' THEN date(printf('%04d-%02d-%02d',
   substr(substr(off_market_date, instr(off_market_date,'/')+1), instr(substr(off_market_date, instr(off_market_date,'/')+1),'/')+1, 4),
   substr(off_market_date, 1, instr(off_market_date,'/')-1),
@@ -1821,6 +1824,8 @@ router.put('/:id', async (req, res) => {
   // A city set on its own never passes through the address parser above, so it kept
   // whatever case it arrived in ("CEDAR RAPIDS" on 147 records, John 2026-11-03).
   if (typeof fields.city === 'string' && fields.city.trim()) fields.city = tidyPlace(fields.city)
+  // One stored format for the off market date, whoever sends it (John, 2026-12-07).
+  if (typeof fields.off_market_date === 'string') fields.off_market_date = toOffMarketDay(fields.off_market_date)
   // Every note carries a date, whoever wrote it. The UI stamps what it adds, but it is
   // not the only writer, and a note that arrives undated here would be undated forever -
   // there is no way to recover a date after the fact (John, 2026-10-05).

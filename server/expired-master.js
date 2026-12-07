@@ -7,6 +7,7 @@
 // of scope (a Hub-only lead never reaches FUB / Sierra drips) — see HUB-SYNC-BRIEF.md.
 import db from './database.js'
 import { parseCsv } from './fsbo-master.js'
+import { toOffMarketDay } from './off-market-date.js'
 import { stopSequencesForClient, isStopStatus } from './lead-sequences.js'
 
 const nowIso = () => new Date().toISOString()
@@ -145,7 +146,8 @@ export async function fetchExpiredMasterRows() {
       name: cell(row, iName), phone: cell(row, iPhone), email: cell(row, iEmail),
       address: cell(row, iAddr), city: cell(row, iCity), state: cell(row, iState), zip: cell(row, iZip),
       tags: cell(row, iTags), mls_status: cell(row, iStatus), notes: cell(row, iNotes),
-      mls_number: cell(row, iMls), off_market_date: cell(row, iOff), listing_agent: cell(row, iAgent),
+      // The sheet writes MM/DD/YYYY; the Hub stores one format, YYYY-MM-DD (John, 2026-12-07).
+      mls_number: cell(row, iMls), off_market_date: toOffMarketDay(cell(row, iOff)), listing_agent: cell(row, iAgent),
       mls_dom: cell(row, iDom), mls_list_date: cell(row, iListDate),
     })
   }

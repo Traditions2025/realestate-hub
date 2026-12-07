@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
 import { DB_DIR, UNDER_TEST } from './db-dir.js'
 import { setupCommSummary } from './comm-summary.js'
+import { convertStoredOffMarketDates } from './off-market-date.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -1014,6 +1015,12 @@ export async function initDb() {
   try { db.run('ALTER TABLE clients ADD COLUMN sms_line_type TEXT') } catch {}
   try { db.run('ALTER TABLE clients ADD COLUMN sms_line_checked_at TEXT') } catch {}
   try { db.run('ALTER TABLE clients ADD COLUMN off_market_date TEXT') } catch {}   // cancelled/expired: when the listing went off market
+  // One stored format, 'YYYY-MM-DD': converts the sheet's 'MM/DD/YYYY' dates (John, 2026-12-07).
+  // Finds nothing once done, so it is a no-op on every later boot.
+  try {
+    const n = convertStoredOffMarketDates(db, withTransaction)
+    if (n) console.log(`[migration] off_market_date: ${n} dates rewritten as YYYY-MM-DD`)
+  } catch (e) { console.error('[migration] off_market_date conversion failed (dates left as they were):', e.message) }
   try { db.run('ALTER TABLE clients ADD COLUMN mls_number TEXT') } catch {}        // cancelled/expired: the listing MLS #
   try { db.run('ALTER TABLE clients ADD COLUMN mls_extract_attempted_at TEXT') } catch {}   // notes parsed for MLS#/off-market (once)
   try { db.run('ALTER TABLE clients ADD COLUMN listing_agent TEXT') } catch {}   // cancelled/expired: listing agent from the master file
