@@ -3222,7 +3222,8 @@ export default function Clients() {
             case 'off_market_date':
               return <div key="off_market_date" className="cl-registered">
                 {item.off_market_date
-                  ? (() => { const d = new Date(String(item.off_market_date).replace(' ', 'T')); return isNaN(d) ? item.off_market_date : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) })()
+                  // A bare 'YYYY-MM-DD' is a calendar day: build it locally, because new Date() reads it as UTC midnight and Central shows the day before.
+                  ? (() => { const s = String(item.off_market_date); const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/); const d = m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(s.replace(' ', 'T')); return isNaN(d) ? item.off_market_date : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) })()
                   : '—'}
               </div>
             case 'mls_status': {

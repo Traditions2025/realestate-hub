@@ -659,8 +659,8 @@ export function buildClientFilter(q) {
     const n = Math.floor(Number(q.off_market_days))
     if (n > 0) {
       where += q.off_market_op === 'more'
-        ? ` AND off_market_date IS NOT NULL AND off_market_date != '' AND date(off_market_date) <= date('now','-${n} days')`
-        : ` AND off_market_date IS NOT NULL AND off_market_date != '' AND date(off_market_date) >= date('now','-${n} days')`
+        ? ` AND off_market_date IS NOT NULL AND off_market_date != '' AND ${OFF_MARKET_DAY} <= date('now','-${n} days')`
+        : ` AND off_market_date IS NOT NULL AND off_market_date != '' AND ${OFF_MARKET_DAY} >= date('now','-${n} days')`
     }
   }
 
@@ -1006,6 +1006,17 @@ for (const k of Object.keys(SMART_LIST_SQL_SUMMARY)) {
   })
 }
 
+// off_market_date is stored two ways: 'YYYY-MM-DD' (typed in the Hub) and 'MM/DD/YYYY' (the
+// Expired master sheet, written as-is). SQLite's date() reads only the first, so 121 of 181
+// sheet dates came back NULL and sank below everything under "newest first": December's new
+// Cancelled/Expired leads never reached the top (John, 2026-12-07). This reads both as a
+// 'YYYY-MM-DD' day, single-digit month or day included; anything else stays NULL.
+export const OFF_MARKET_DAY = `(CASE WHEN off_market_date LIKE '%/%/%' THEN date(printf('%04d-%02d-%02d',
+  substr(substr(off_market_date, instr(off_market_date,'/')+1), instr(substr(off_market_date, instr(off_market_date,'/')+1),'/')+1, 4),
+  substr(off_market_date, 1, instr(off_market_date,'/')-1),
+  substr(substr(off_market_date, instr(off_market_date,'/')+1), 1, instr(substr(off_market_date, instr(off_market_date,'/')+1),'/')-1)))
+  ELSE date(off_market_date) END)`
+
 // Map sort key to SQL ORDER BY. Every entry gets a final `id ASC` tiebreak at query time
 // (totalOrder below) unless it already ends on id.
 export const SORT_OPTIONS = {
@@ -1050,8 +1061,8 @@ export const SORT_OPTIONS = {
   price_low: `CAST(NULLIF(COALESCE(NULLIF(fsbo_price,''), NULLIF(mls_list_price,'')), '0') AS REAL) ASC NULLS LAST`,
   highest_score: 'CAST(lead_score AS INTEGER) DESC NULLS LAST',
   lowest_score: 'CAST(lead_score AS INTEGER) ASC NULLS LAST',
-  off_market_recent: "date(off_market_date) DESC NULLS LAST",
-  off_market_oldest: "date(off_market_date) ASC NULLS LAST",
+  off_market_recent: `${OFF_MARKET_DAY} DESC NULLS LAST`,
+  off_market_oldest: `${OFF_MARKET_DAY} ASC NULLS LAST`,
   name_az: 'last_name ASC, first_name ASC',
   name_za: 'last_name DESC, first_name DESC',
   zip_az: "NULLIF(zip,'') ASC NULLS LAST",
