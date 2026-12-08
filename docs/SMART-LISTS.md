@@ -56,6 +56,8 @@ Some rules use these, written as `${WORKABLE}` and `${PAST_CLIENT_SQL}`:
 
 In the order they appeared on the Clients tab. Every rule also has "not merged into another lead" added in front of it when it runs.
 
+**Removed 8 Dec 2026 (John):** #3 Marion Condo · Viewers and #4 Marion Condo · Owners are off the Clients tab and out of `SMART_LIST_SQL`. Their rules are kept below for the record; the data they read (`fub_activity.marion_condo_band`, `condo_properties`) was not touched. 31 lists remain.
+
 | # | Button label | Key | Speed | Also used on |
 |---|---|---|---|---|
 | 1 | Home Value · Requested | `home_value_requested` | fast | Dashboard |

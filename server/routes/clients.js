@@ -787,22 +787,9 @@ export const SMART_LIST_SQL = {
       AND COALESCE(clients.marketing_email_opt_out,0) = 0
       AND COALESCE(clients.email_status,'') NOT IN ('OptedOut','ReportedAsSpam','WrongAddress'))`,
 
-  // Reads a precomputed flag. Deciding this live was 6.99s of an 8.0s page load.
-  // POST /api/admin/refresh-condo-band recomputes it; the hourly FUB activity sync
-  // flags new rows as they arrive.
-  marion_condo_viewers:
-    `(${WORKABLE} AND EXISTS (
-        SELECT 1 FROM fub_activity fa
-        WHERE fa.client_id = clients.id AND fa.marion_condo_band = 1))`,
-
-  // Lives at an address that IS a Marion condo in the export - a potential SELLER.
-  // Matched on the stored address_key, which strips street types and directionals, so
-  // "3900 Deer Valley Dr" still matches "3900 Deer Valley Drive B".
-  marion_condo_owners:
-    `(${WORKABLE} AND COALESCE(clients.address,'') <> '' AND EXISTS (
-        SELECT 1 FROM condo_properties cp
-        WHERE lower(COALESCE(cp.city,'')) = 'marion'
-          AND cp.address_key = clients.address_key))`,
+  // Marion Condo · Viewers and · Owners were removed (John, 2026-12-08). Their data stays:
+  // fub_activity.marion_condo_band and condo_properties are untouched, and the rules are in
+  // docs/SMART-LISTS.md and git history if the lists are wanted back.
 
   // Past client who came back to the website in the last 30 days after being away 180+ days
   // (a recent FUB visit with NO prior visit in the 180 days before it).

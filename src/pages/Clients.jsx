@@ -173,8 +173,6 @@ function fsboDomLive(listDate, stored) {
 const SMART_LISTS = [
   { key: 'home_value_requested', label: 'Home Value · Requested', desc: 'Everyone who has asked what their home is worth online — excludes Dead and Do Not Contact. A repeat requester appears once' },
   { key: 'past_client_blast_ready', label: 'Past Client Blast · Ready', desc: 'Past clients verified ready for the Oct 2026 weekly blast — excludes real email opt-outs, bad addresses and spam reports' },
-  { key: 'marion_condo_viewers', label: 'Marion Condo · Viewers', desc: 'Viewed a Marion condo $150k-$300k, ever — confirmed against the MLS condo export' },
-  { key: 'marion_condo_owners', label: 'Marion Condo · Owners', desc: 'Lives at an address that is a Marion condo in the MLS export — potential sellers' },
   { key: 'returned_past_client', label: 'Past Client Returned (180d+)', desc: 'Past clients who came back to the website after 180+ days away' },
   { key: 'past_client_no_email', label: 'Past Client · No Email 90d', desc: "Past clients we haven't emailed in the last 90 days" },
   { key: 'most_active', label: 'Most Active (20+ / 30d)', desc: 'Leads who viewed 20+ listings in the last 30 days' },
