@@ -76,6 +76,21 @@ function RecipientPicker({ label, emails, onChange }) {
   )
 }
 
+// Which kind of email opt-out a lead has (John, 2026-12-08). Mirrors server/email-optout.js:
+//   'email' = opted out of OUR email (unsubscribed from / reported one of our emails, or a
+//             Sierra opt-out with no sign it was only about listing alerts)
+//   'alert' = only stopped Sierra's listing alerts; our emails are still fine
+function optOutKind(c) {
+  if (!c) return null
+  const tags = String(c.tags || '')
+  const sierraOptOut = !!Number(c.marketing_email_opt_out) || c.email_status === 'OptedOut'
+  const alertSign = !!Number(c.ealert_opt_out) || /E-Alert Unsubscribed|Unsubscribed to E-Alerts/.test(tags)
+  const alertOnly = alertSign && !/Imported Stage: Do Not Contact/.test(tags)
+  if (Number(c.hub_email_unsubscribed) === 1 || c.email_status === 'ReportedAsSpam' || (sierraOptOut && !alertOnly)) return 'email'
+  if (sierraOptOut || alertSign) return 'alert'
+  return null
+}
+
 // A body that has no HTML tags is plain text — convert to HTML so it renders
 // (and keeps its line breaks) in the WYSIWYG editor.
 function ensureHtmlBody(s) {
@@ -3133,10 +3148,10 @@ export default function Clients() {
             case 'email':
               return <div key="email" className="cl-email">
                 {item.email || '—'}
-                {item.email_status && item.email_status !== 'Unknown' && <span className="email-status-tag">{item.email_status}</span>}
-                {item.marketing_email_opt_out
-                  ? <span className="email-status-tag" style={{ background: '#fee2e2', color: '#b91c1c' }} title="Opted out of marketing email (still emailable — tagged)">Email opt-out</span>
-                  : (item.ealert_opt_out ? <span className="email-status-tag" style={{ background: '#fef3c7', color: '#92400e' }} title="Only unsubscribed from property alerts — still fine to email">Alerts off</span> : null)}
+                {item.email_status && item.email_status !== 'Unknown' && !(item.email_status === 'OptedOut' && optOutKind(item) === 'alert') && <span className="email-status-tag">{item.email_status}</span>}
+                {optOutKind(item) === 'email'
+                  ? <span className="email-status-tag" style={{ background: '#fee2e2', color: '#b91c1c' }} title="Opted out of our emails: left out of blasts, campaigns and audiences">Email opt-out</span>
+                  : (optOutKind(item) === 'alert' ? <span className="email-status-tag" style={{ background: '#fef3c7', color: '#92400e' }} title="Only unsubscribed from Sierra's listing alerts: still fine to email">Listing alerts off</span> : null)}
               </div>
             case 'address':
               return <div key="address" className="cl-address">
@@ -3395,9 +3410,9 @@ export default function Clients() {
             <div className="lead-action-bar">
               <div className="lead-action-bar-row">
                 {detail.email && (
-                  <button className="lead-action-btn lead-action-email" onClick={() => openEmailComposer('')} title={detail.marketing_email_opt_out ? 'This contact is tagged opted-out of email — sending is allowed but use judgment' : undefined}>
+                  <button className="lead-action-btn lead-action-email" onClick={() => openEmailComposer('')} title={optOutKind(detail) === 'email' ? 'Opted out of our emails: a personal one-to-one email is allowed, but use judgment' : undefined}>
                     <span className="lead-action-icon">✉</span>
-                    <span>Email{detail.marketing_email_opt_out ? ' (opted out)' : ''}</span>
+                    <span>Email{optOutKind(detail) === 'email' ? ' (opted out)' : ''}</span>
                   </button>
                 )}
                 {detail.phone && !detail.hub_text_opt_out && (
@@ -3598,8 +3613,8 @@ export default function Clients() {
                 <p><strong>Source:</strong> {detail.source || '—'}</p>
                 <p><strong>Agent:</strong> {detail.agent_assigned || '—'}</p>
                 {detail.register_date && <p><strong>Registered:</strong> {new Date(detail.register_date).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })} <span style={{ fontSize: 14.5, color: 'var(--text-muted)' }}>(from FUB)</span></p>}
-                {detail.marketing_email_opt_out ? <p style={{color: '#b45309'}}><strong>Email Opt-Out:</strong> Tagged (still emailable — note many of these are only property-alert unsubscribes)</p> : null}
-                {!detail.marketing_email_opt_out && detail.ealert_opt_out ? <p style={{color: '#92400e'}}><strong>Property Alerts:</strong> Unsubscribed (email is still fine)</p> : null}
+                {optOutKind(detail) === 'email' ? <p style={{color: '#b45309'}}><strong>Email Opt-Out:</strong> Opted out of our emails (left out of blasts, campaigns and audiences)</p> : null}
+                {optOutKind(detail) === 'alert' ? <p style={{color: '#92400e'}}><strong>Listing Alerts:</strong> Unsubscribed from Sierra's listing alerts only (our emails are still fine)</p> : null}
                 {detail.hub_text_opt_out ? <p style={{ color: '#ef4444' }}><strong>Texting stopped:</strong> replied STOP to our number — no texts (calling is still allowed)</p> : null}
                 {!detail.hub_text_opt_out && detail.text_opt_out ? <p style={{ color: '#92400e' }}><strong>Prior text opt-out:</strong> on file from before (informational — texting from the Hub is still allowed)</p> : null}
                 {detail.sierra_lead_id && <p><strong>Sierra ID:</strong> {detail.sierra_lead_id}</p>}

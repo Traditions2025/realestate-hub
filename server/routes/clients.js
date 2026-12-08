@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { marketingBlockedSql } from '../email-optout.js'
 import crypto from 'crypto'
 import db from '../database.js'
 import { stopSequencesForClient, isStopStatus, activeSequencesForClient } from '../lead-sequences.js'
@@ -435,7 +436,8 @@ export function buildClientFilter(q) {
   if (q.has_phone === '1' || q.has_phone === 'true') where += " AND phone IS NOT NULL AND TRIM(phone) != ''"
   else if (q.has_phone === '0') where += " AND (phone IS NULL OR TRIM(phone) = '')"
   if (q.exclude_optouts === '1' || q.exclude_optouts === 'true') {
-    where += ' AND (marketing_email_opt_out IS NULL OR marketing_email_opt_out = 0)'
+    // Opted out of OUR email; a Sierra listing-alert unsubscribe alone does not count.
+    where += ` AND NOT ${marketingBlockedSql()}`
   }
 
   // Email status filter
@@ -776,16 +778,17 @@ export const SMART_LIST_SQL = {
   // NO_MARKETING is deliberately NOT filtered here. It is an imported tag from the
   // 2026-05-11 bulk load, always paired with NO_TEXT, present on thousands of records,
   // created by nothing in this codebase and honoured by nothing in it either -
-  // emailHardBlock checks email_status and isBlockedEmail, and a real opt-out lives in
-  // marketing_email_opt_out / email_status='OptedOut'. Filtering on it excluded ten past
+  // emailHardBlock checks email_status and isBlockedEmail, and a real opt-out is decided by
+  // marketingBlockedSql (server/email-optout.js; a Sierra listing-alert unsubscribe alone is
+  // not one, John 2026-12-08). Filtering on NO_MARKETING excluded ten past
   // clients the source file had already cleared, whose OptOutFlags column was empty.
   //
   // The real blocks still apply through WORKABLE and the send path's own checks.
   past_client_blast_ready:
     `(${WORKABLE} AND clients.tags LIKE '%Blast Ready 2026-10-09%'
       AND COALESCE(clients.email,'') <> ''
-      AND COALESCE(clients.marketing_email_opt_out,0) = 0
-      AND COALESCE(clients.email_status,'') NOT IN ('OptedOut','ReportedAsSpam','WrongAddress'))`,
+      AND NOT ${marketingBlockedSql('clients')}
+      AND COALESCE(clients.email_status,'') NOT IN ('ReportedAsSpam','WrongAddress'))`,
 
   // Marion Condo · Viewers and · Owners were removed (John, 2026-12-08). Their data stays:
   // fub_activity.marion_condo_band and condo_properties are untouched, and the rules are in

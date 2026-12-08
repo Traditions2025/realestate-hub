@@ -16,6 +16,7 @@ import Anthropic from '@anthropic-ai/sdk'
 import db from '../database.js'
 import { fubGet, fubConfigured } from '../fub-helper.js'
 import { emailHardBlock } from './email.js'
+import { isMarketingBlocked } from '../email-optout.js'
 
 const router = Router()
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6'
@@ -121,7 +122,7 @@ function buildDossier(client, fub, sierraNotes) {
     tags: (() => { try { return JSON.parse(client.tags || '[]') } catch { return [] } })(),
     created: dt(client.sierra_creation_date),
     last_web_activity: client.last_fub_activity_at ? `${dt(client.last_fub_activity_at)}: ${client.last_fub_activity_type || ''} ${client.last_fub_activity_detail || ''}`.trim() : null,
-    marketing_opt_out: !!client.marketing_email_opt_out,
+    marketing_opt_out: isMarketingBlocked(client),
     short_summary: clip(client.short_summary, 300) || null,
     hub_notes: clip(client.notes, 1500) || null,
     hub_note_records: noteRecords.map(x => ({ when: dt(x.created_at), title: clip(x.title, 100), body: clip(x.content, 400) })),

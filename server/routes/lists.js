@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import db from '../database.js'
+import { marketingBlockedSql } from '../email-optout.js'
 import { compileAudience, previewAudience, fieldMeta } from '../smart-audience.js'
 import { syncFsboMaster, ensureFsboListIncludesMaster, fsboMasterCsvUrl } from '../fsbo-master.js'
 import { requirePermission } from './auth.js'
@@ -524,7 +525,7 @@ function buildClientFilterForList(q) {
     params.push(...q.fsbo_statuses_include)
   }
   if (q.has_email) where += " AND email IS NOT NULL AND email != ''"
-  if (q.exclude_optouts) where += ' AND (marketing_email_opt_out IS NULL OR marketing_email_opt_out = 0)'
+  if (q.exclude_optouts) where += ` AND NOT ${marketingBlockedSql()}`
   if (q.score_min) { where += ' AND CAST(lead_score AS INTEGER) >= ?'; params.push(Number(q.score_min)) }
   if (q.score_max) { where += ' AND CAST(lead_score AS INTEGER) <= ?'; params.push(Number(q.score_max)) }
   if (q.visits_min) { where += ' AND visits >= ?'; params.push(Number(q.visits_min)) }

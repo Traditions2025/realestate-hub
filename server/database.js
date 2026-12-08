@@ -5,6 +5,7 @@ import { dirname, join } from 'path'
 import { DB_DIR, UNDER_TEST } from './db-dir.js'
 import { setupCommSummary } from './comm-summary.js'
 import { convertStoredOffMarketDates } from './off-market-date.js'
+import { backfillHubUnsubscribed } from './email-optout.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -2133,6 +2134,12 @@ export async function initDb() {
     try { db.run(`ALTER TABLE email_events ADD COLUMN ${col} ${type}`) } catch {}
   }
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_events_email ON email_events(email_id, event_type)') } catch {}
+  // Opted out of OUR email, owned by the Hub (John, 2026-12-08). Sierra overwrites
+  // marketing_email_opt_out on every sync, and a Sierra listing-alert unsubscribe sets it
+  // too, so it cannot say who opted out of us. See server/email-optout.js. Filled once from
+  // the SendGrid history already on file; the event webhook keeps it current after that.
+  // The one-time fill runs below, once app_settings exists.
+  try { db.run('ALTER TABLE clients ADD COLUMN hub_email_unsubscribed INTEGER DEFAULT 0') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_pmid ON email_log(provider_message_id)') } catch {}
   // Dashboard "sent via Hub / send failures" counts read this instead of the whole email log
   // (~380 ms each on the backup copy). Release 1.4.
@@ -2196,6 +2203,15 @@ export async function initDb() {
       updated_at TEXT DEFAULT (datetime('now'))
     )
   `)
+  // hub_email_unsubscribed, filled ONCE from the SendGrid history on file (John, 2026-12-08;
+  // see server/email-optout.js). After this the event webhook keeps it current.
+  try {
+    if (getSetting('hub_email_unsubscribed_backfill_v1', '') !== 'done') {
+      const n = backfillHubUnsubscribed(db)
+      setSetting('hub_email_unsubscribed_backfill_v1', 'done')
+      console.log(`[migration] hub_email_unsubscribed: ${n} leads marked from SendGrid history`)
+    }
+  } catch (e) { console.error('[migration] hub_email_unsubscribed backfill failed (will retry next boot):', e.message) }
 
   // =============================================
   // SIERRA SYNC LOG

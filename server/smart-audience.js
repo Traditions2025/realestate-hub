@@ -7,6 +7,7 @@
 // resolved via correlated subqueries against the AI/comms/activity tables.
 //
 // SEGMENTATION ONLY. This module builds queries and previews counts. It never sends.
+import { marketingBlockedSql } from './email-optout.js'
 
 // ---- Field registry: key -> { sql, type, label, group } ----
 // `sql` is a scalar SQL expression evaluated per clients row (may be a correlated subquery).
@@ -23,7 +24,8 @@ const FIELDS = {
   lead_score:        { sql: 'CAST(c.lead_score AS INTEGER)', type: 'num', label: 'Lead score', group: 'Scores' },
   realist_sell_score:{ sql: 'c.realist_sell_score', type: 'num', label: 'Realist sell score', group: 'Scores' },
   has_email:         { sql: "(CASE WHEN c.email IS NOT NULL AND c.email != '' THEN 1 ELSE 0 END)", type: 'bool', label: 'Has email', group: 'Contact' },
-  email_opt_out:     { sql: 'COALESCE(c.marketing_email_opt_out,0)', type: 'bool', label: 'Email opted out', group: 'Contact' },
+  // Opted out of OUR email; a Sierra listing-alert unsubscribe alone does not count (John, 2026-12-08).
+  email_opt_out:     { sql: `(CASE WHEN ${marketingBlockedSql('c')} THEN 1 ELSE 0 END)`, type: 'bool', label: 'Email opted out (our emails)', group: 'Contact' },
   text_opt_out:      { sql: 'COALESCE(c.hub_text_opt_out,0)', type: 'bool', label: 'Text opted out (STOP)', group: 'Contact' },
   created_days:      { sql: "(julianday('now') - julianday(c.created_at))", type: 'num', label: 'Days since added', group: 'Timing' },
   // Added 2026-10-05 so the annual Not in Market recheck can live on a smart list instead

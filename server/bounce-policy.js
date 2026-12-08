@@ -17,6 +17,7 @@
 // Every stop writes a tag saying WHY, so the reason is visible on the profile and
 // filterable in the Clients list rather than buried in a log.
 import db from './database.js'
+import { markHubUnsubscribed } from './email-optout.js'
 
 export const STOP_TAG = {
   hard: 'Email Stopped: Hard Bounce',
@@ -111,7 +112,7 @@ export function applyFailure(clientId, failure = {}, { dryRun = false } = {}) {
       tags ? [status, tags, nowIso(), clientId] : [status, nowIso(), clientId])
     // A spam report is the person telling us to stop. Marketing stops; a human still owns
     // the relationship, which is why this is flagged rather than quietly filed away.
-    if (stop === 'spam') db.run('UPDATE clients SET marketing_email_opt_out = 1 WHERE id = ?', [clientId])
+    if (stop === 'spam') { db.run('UPDATE clients SET marketing_email_opt_out = 1 WHERE id = ?', [clientId]); markHubUnsubscribed(db, clientId) }
     try {
       db.run(`INSERT INTO notes (title, content, related_type, related_id, created_at)
               VALUES (?,?,?,?,?)`, ['Email marketing stopped', detail, 'client', clientId, nowIso()])

@@ -7,6 +7,7 @@ import { TRANSACTION_TEMPLATES, PRELISTING_TEMPLATES, fillMergeVars, buildMergeV
 import { buildDigest, sendDigest } from '../transaction-digest.js'
 import { autoEmailSuppressedReason, suppressedCampaignReason, isLeadInitiatedEmail } from '../suppressed-campaigns.js'
 import { isUsHoliday } from '../holidays.js'
+import { isMarketingBlocked, isSierraOptOut, markHubUnsubscribed } from '../email-optout.js'
 
 const router = Router()
 const n = (v) => v === undefined || v === '' ? null : v
@@ -680,12 +681,12 @@ export function emailHardBlock(client) {
   return null
 }
 // Soft, informational: which kind of opt-out is on file (for tagging), or null.
-//   'email' = actually opted out of our marketing email
-//   'alert' = only unsubscribed from property alerts (still emailable)
+//   'email' = opted out of our marketing email (see server/email-optout.js)
+//   'alert' = only unsubscribed from Sierra's listing alerts (still emailable)
 export function emailOptOutTag(client) {
   if (!client) return null
-  if (client.marketing_email_opt_out || client.email_status === 'OptedOut') return 'email'
-  if (client.ealert_opt_out) return 'alert'
+  if (isMarketingBlocked(client)) return 'email'
+  if (client.ealert_opt_out || isSierraOptOut(client)) return 'alert'
   return null
 }
 
@@ -1590,6 +1591,13 @@ router.post('/events', async (req, res) => {
       // Suppression: spam report / unsubscribe respects the existing marketing opt-out flag.
       if (row.client_id && (type === 'spamreport' || type === 'unsubscribe')) {
         try { db.run('UPDATE clients SET marketing_email_opt_out=1 WHERE id=?', [row.client_id]) } catch {}
+      }
+      // The Hub-owned record of it (John, 2026-12-08). Sierra's next sync can reset
+      // marketing_email_opt_out to 0; this flag it never touches. A send SendGrid dropped
+      // because the address is on our unsubscribe list says the same thing.
+      if (row.client_id && (type === 'spamreport' || type === 'unsubscribe'
+          || (type === 'dropped' && /unsubscribed/i.test(String(ev.reason || ''))))) {
+        markHubUnsubscribed(db, row.client_id)
       }
       // THE FEEDBACK LOOP. Without this the bounce stopped here: the lead stayed marked
       // sendable, stayed enrolled, and every later send was discarded by SendGrid before

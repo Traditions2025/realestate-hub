@@ -2,6 +2,7 @@ import { Router } from 'express'
 import db from '../database.js'
 import { AI_MODEL, getAiClient } from './followup.js'
 import { enrollInDrip } from './drips.js'
+import { isMarketingBlocked } from '../email-optout.js'
 
 const router = Router()
 
@@ -11,13 +12,14 @@ const nameOf = (c) => `${c.first_name || ''} ${c.last_name || ''}`.trim() || '(n
 const tagsOf = (c) => (parse(c.tags, []) || []).map(t => String(t).toLowerCase())
 const daysSince = (s) => { if (!s) return null; const t = Date.parse(s); if (isNaN(t)) return null; return Math.floor((Date.now() - t) / 86400000) }
 const money = (v) => v ? '$' + Number(v).toLocaleString() : ''
-const isOptedOut = (c) => !!c.marketing_email_opt_out || ['OptedOut', 'ReportedAsSpam', 'WrongAddress'].includes(c.email_status)
+// Opted out of OUR email (not a Sierra listing-alert unsubscribe), or a bad address.
+const isOptedOut = (c) => isMarketingBlocked(c) || c.email_status === 'WrongAddress'
 
 // Columns we score on (keep the payload lean vs SELECT *).
 const COLS = `id, first_name, last_name, email, phone, type, status, source, tags, city, state, zip, address,
   lead_score, lead_grade, created_at, sierra_creation_date, sierra_update_date,
   last_fub_activity_at, last_fub_activity_type, last_fub_activity_detail, fub_viewed_cities,
-  search_price_min, search_price_max, has_saved_search, visits, marketing_email_opt_out, ealert_opt_out,
+  search_price_min, search_price_max, has_saved_search, visits, marketing_email_opt_out, ealert_opt_out, hub_email_unsubscribed,
   email_status, linkedin_url, job_title, employer`
 
 // ---------- context (built once per analyze) ----------

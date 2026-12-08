@@ -1,6 +1,7 @@
 import express, { Router } from 'express'
 import Anthropic from '@anthropic-ai/sdk'
 import db from '../database.js'
+import { marketingBlockedSql } from '../email-optout.js'
 import { CHANNELS, LEGACY_ASSET_TO_CHANNEL } from '../editorial/rules.js'
 import { startRun, applyVersion, recordHumanEdits } from '../editorial/service.js'
 
@@ -567,8 +568,8 @@ router.get('/:id/matched-leads', (req, res) => {
     FROM clients
     WHERE has_saved_search = 1
       AND email IS NOT NULL AND email != ''
-      AND (marketing_email_opt_out IS NULL OR marketing_email_opt_out = 0)
-      AND (email_status IS NULL OR email_status NOT IN ('Bounced','Invalid','Spam','OptedOut'))
+      AND NOT ${marketingBlockedSql()}
+      AND (email_status IS NULL OR email_status NOT IN ('Bounced','Invalid','Spam','WrongAddress'))
       AND (status IS NULL OR status NOT IN ('junk','donotcontact','blocked','archived'))
   `)
 

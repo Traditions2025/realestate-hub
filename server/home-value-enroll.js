@@ -20,6 +20,7 @@
 // landing the same day. Two emails from the same team in one day is how a warm contact
 // becomes an unsubscribe.
 import db from './database.js'
+import { isMarketingBlocked, isSierraOptOut } from './email-optout.js'
 import { rule } from './rules.js'
 import { usableStreet, usableFirstName } from './routes/email.js'
 
@@ -148,9 +149,10 @@ export function homeValueEligibility(c, ctx = {}) {
 
   const email = String(c.email || '').trim()
   if (!email || /notvalidemail/i.test(email)) return 'no real email'
-  if (c.marketing_email_opt_out) return 'opted out of marketing email'
+  if (isMarketingBlocked(c)) return 'opted out of marketing email'
   const es = String(c.email_status || '').trim().toLowerCase()
-  if (!ALLOWED_EMAIL_STATUS.has(es)) return `email status ${c.email_status || '(blank)'}`
+  // A Sierra 'OptedOut' that was only about listing alerts is not an opt-out from us.
+  if (!ALLOWED_EMAIL_STATUS.has(es) && !(es === 'optedout' && isSierraOptOut(c))) return `email status ${c.email_status || '(blank)'}`
 
   // Recent lookups only (John, 2026-09-29). Someone who checked their value last week
   // should not get an email asking them to check their value; someone who checked a year
