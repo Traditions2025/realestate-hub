@@ -1003,13 +1003,13 @@ export async function sendViaSendGrid(to, toName, subject, body, replyTo, ccList
         // SendGrid swaps `<% %>` for the unsubscribe link.
         ...(isBulkCategory(category) ? { subscription_tracking: {
           enable: true,
-          // SendGrid appends this AFTER the whole body, so on a designed email it lands
-          // outside the card and would sit full-width against the page edge. Centering it
-          // in a table of the same width keeps it in line with the card above.
+          // SendGrid appends this AFTER the whole body. It sits on the LEFT, in line with
+          // the first letter of the message (John, 2026-12-08): centred in a 640px box it
+          // floated mid-screen under a plain left-aligned email.
           html: '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:transparent;">'
-            + '<tr><td align="center" style="padding:4px 12px 26px;">'
+            + '<tr><td align="left" style="padding:4px 0 26px;">'
             + '<table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;">'
-            + '<tr><td style="padding:0 32px;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#8a8f98;">'
+            + '<tr><td align="left" style="padding:0;text-align:left;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#8a8f98;">'
             + '<% Unsubscribe %>'
             + '</td></tr></table></td></tr></table>',
           text: 'Unsubscribe: <% %>',
