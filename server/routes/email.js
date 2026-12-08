@@ -680,6 +680,24 @@ export function emailHardBlock(client) {
   if (client.email_status === 'WrongAddress') return 'wrong address'
   return null
 }
+// Which addresses a send goes to (John, 2026-12-08). Normally just the main email. With
+// `all` (the "send to all of a lead's emails" option on Bulk Email and drips) it is the main
+// email plus every alt_emails entry, once each, for couple profiles that hold both spouses'
+// addresses. A bad-address verdict belongs to the main email only, so it drops that one
+// address and not the spouse's. Unsubscribes and bounces are per address at SendGrid, which
+// refuses a suppressed address on its own, so one spouse opting out does not stop the other.
+export function recipientEmails(client, { all = false } = {}) {
+  const usable = e => e && e.includes('@') && !isBlockedEmail(e) && !/notvalidemail/i.test(e)
+  const main = String(client?.email || '').trim()
+  const out = []
+  const seen = new Set()
+  const add = e => { const k = e.toLowerCase(); if (!seen.has(k) && usable(e)) { seen.add(k); out.push(e) } }
+  if (client?.email_status !== 'WrongAddress') add(main)
+  else seen.add(main.toLowerCase())
+  if (all) for (const e of String(client?.alt_emails || '').split(/[,;\s]+/).map(s => s.trim()).filter(Boolean)) add(e)
+  return out
+}
+
 // Soft, informational: which kind of opt-out is on file (for tagging), or null.
 //   'email' = opted out of our marketing email (see server/email-optout.js)
 //   'alert' = only unsubscribed from Sierra's listing alerts (still emailable)
@@ -717,8 +735,12 @@ export function logSentToInbox(client, subject, body, externalId, attachments = 
 }
 
 export async function sendSequenceEmail(client, cfg = {}, category = null) {
+  // cfg.all_emails: also send to the lead's other addresses (drip option, John 2026-12-08).
+  // Then a bad MAIN address no longer stops the send while a spouse's address still works.
+  const to = recipientEmails(client, { all: !!cfg.all_emails })
   const hard = emailHardBlock(client)
-  if (hard) return { ok: false, reason: hard }
+  if (hard && !(cfg.all_emails && hard === 'wrong address' && to.length)) return { ok: false, reason: hard }
+  if (!to.length) return { ok: false, reason: 'no usable email' }
   // Campaign-owned leads get no automated email. Checked HERE because this is the
   // shared sender behind every drip step, listing alert and sequence email, while the
   // manual composers in this file deliberately do not consult it. The category decides
@@ -743,17 +765,28 @@ export async function sendSequenceEmail(client, cfg = {}, category = null) {
     try { cards = await buildPropertyCardsLive(client, Number(cfg.max) || 4) } catch {}
     body = /\{\{properties\}\}/.test(body) ? body.replace(/\{\{properties\}\}/g, cards) : (body + cards)
   }
-  const sgResp = await sendViaSendGrid(client.email, `${client.first_name || ''} ${client.last_name || ''}`.trim(), subject, body, cfg.reply_to || null, [], [], [], category)
-  logSentToInbox(client, subject, body, category ? `${category}_${Date.now()}_${client.id}` : null)
-  // Engagement tracking: sequence/drip sends are the bulk of Hub email volume, and they used
-  // to skip email_log entirely — no message id meant the Event Webhook could never attach
-  // opens/clicks. Every send now gets a row with the SendGrid message id.
-  try {
-    db.run(`INSERT INTO email_log (client_id, to_email, from_email, from_name, subject, body, template, status, provider, provider_message_id, sent_by)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      [client.id, client.email, FROM_EMAIL, (db.getSetting && db.getSetting('email_from_name', '')) || FROM_NAME, subject, body, category || 'sequence', 'sent', 'sendgrid', sgResp?.messageId || null, 'drip'])
-  } catch { /* logging must never break a send */ }
-  return { ok: true, subject }
+  // One email per address, each its own message, so each address gets its own unsubscribe
+  // link and its own opens/clicks. The main email goes first and decides success: if it
+  // fails the step fails as before; a failed extra address is logged and skipped.
+  let sent = 0
+  for (const [i, addr] of to.entries()) {
+    let sgResp
+    try { sgResp = await sendViaSendGrid(addr, `${client.first_name || ''} ${client.last_name || ''}`.trim(), subject, body, cfg.reply_to || null, [], [], [], category) }
+    catch (e) { if (i === 0 && to.length === 1) throw e; console.error('[email] extra address failed', addr, e.message); continue }
+    sent++
+    const who = addr === client.email ? client : { ...client, email: addr }
+    logSentToInbox(who, subject, body, category ? `${category}_${Date.now()}_${client.id}${i ? '_' + i : ''}` : null)
+    // Engagement tracking: sequence/drip sends are the bulk of Hub email volume, and they used
+    // to skip email_log entirely — no message id meant the Event Webhook could never attach
+    // opens/clicks. Every send now gets a row with the SendGrid message id.
+    try {
+      db.run(`INSERT INTO email_log (client_id, to_email, from_email, from_name, subject, body, template, status, provider, provider_message_id, sent_by)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        [client.id, addr, FROM_EMAIL, (db.getSetting && db.getSetting('email_from_name', '')) || FROM_NAME, subject, body, category || 'sequence', 'sent', 'sendgrid', sgResp?.messageId || null, 'drip'])
+    } catch { /* logging must never break a send */ }
+  }
+  if (!sent) throw new Error('send failed for every address')
+  return { ok: true, subject, sent_to: sent }
 }
 
 // Render a sequence/drip step exactly as sendSequenceEmail would build it, but
@@ -1154,7 +1187,7 @@ router.get('/merge-fields', (_req, res) => res.json(EMAIL_MERGE_FIELDS))
 // polls /bulk-status for progress.
 let _bulkState = { running: false, total: 0, done: 0, sent: 0, failed: 0, skipped: 0, noListings: 0, startedAt: null, finishedAt: null, errors: [] }
 
-async function runBulkSend(client_ids, subject, body, template) {
+async function runBulkSend(client_ids, subject, body, template, allEmails = false) {
   _bulkState = { running: true, total: client_ids.length, done: 0, sent: 0, failed: 0, skipped: 0, noListings: 0, startedAt: new Date().toISOString(), finishedAt: null, errors: [] }
   const wantsProperties = (body || '').includes('{{properties}}')
   // Create a campaign row for the Reporting tab; tag every send with its category
@@ -1166,7 +1199,11 @@ async function runBulkSend(client_ids, subject, body, template) {
   try {
     for (const id of client_ids) {
       const client = db.get('SELECT * FROM clients WHERE id = ?', [Number(id)])
-      if (emailHardBlock(client)) { _bulkState.skipped++; _bulkState.done++; continue }
+      // "Send to all of a lead's emails" (John, 2026-12-08): see recipientEmails. A bad main
+      // address then only drops that address, not the spouse's.
+      const to = client ? recipientEmails(client, { all: allEmails }) : []
+      const hard = emailHardBlock(client)
+      if ((hard && !(allEmails && hard === 'wrong address' && to.length)) || !to.length) { _bulkState.skipped++; _bulkState.done++; continue }
       // A bulk blast is marketing mail, so a campaign-owned lead swept in by a list
       // filter is skipped and counted, exactly as a hard-blocked address would be.
       if (suppressedCampaignReason(client)) { _bulkState.skipped++; _bulkState.done++; continue }
@@ -1179,17 +1216,23 @@ async function runBulkSend(client_ids, subject, body, template) {
         if (!cardsHtml) { _bulkState.noListings++; _bulkState.skipped++; _bulkState.done++; continue }
         filledBody = filledBody.replace(/\{\{properties\}\}/g, cardsHtml)
       }
-      try {
-        const result = await sendViaSendGrid(client.email, `${client.first_name} ${client.last_name}`, filledSubject, filledBody, undefined, [], [], [], category)
-        db.run(`INSERT INTO email_log (client_id, to_email, from_email, from_name, subject, body,
-          template, status, provider, provider_message_id, sent_by, campaign_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [client.id, client.email, FROM_EMAIL, FROM_NAME, filledSubject, filledBody, n(template), 'sent', 'sendgrid', n(result.messageId), 'team', campaignId])
-        logSentToInbox(client, filledSubject, filledBody, `${category}_${client.id}`)   // show under Inbox → Sent
-        _bulkState.sent++
-      } catch (err) {
-        _bulkState.failed++
-        if (_bulkState.errors.length < 10) _bulkState.errors.push({ client_id: id, error: err.message })
+      // One message per address (each with its own unsubscribe link and tracking).
+      let leadSent = false
+      for (const [i, addr] of to.entries()) {
+        try {
+          const result = await sendViaSendGrid(addr, `${client.first_name} ${client.last_name}`, filledSubject, filledBody, undefined, [], [], [], category)
+          db.run(`INSERT INTO email_log (client_id, to_email, from_email, from_name, subject, body,
+            template, status, provider, provider_message_id, sent_by, campaign_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [client.id, addr, FROM_EMAIL, FROM_NAME, filledSubject, filledBody, n(template), 'sent', 'sendgrid', n(result.messageId), 'team', campaignId])
+          logSentToInbox(addr === client.email ? client : { ...client, email: addr }, filledSubject, filledBody, `${category}_${client.id}${i ? '_' + i : ''}`)   // show under Inbox → Sent
+          leadSent = true
+          if (i) _bulkState.extraAddresses = (_bulkState.extraAddresses || 0) + 1
+        } catch (err) {
+          if (_bulkState.errors.length < 10) _bulkState.errors.push({ client_id: id, email: addr, error: err.message })
+        }
       }
+      if (leadSent) _bulkState.sent++
+      else _bulkState.failed++
       _bulkState.done++
     }
     db.run('INSERT INTO activity_log (action, entity_type, details) VALUES (?,?,?)',
@@ -1205,13 +1248,13 @@ async function runBulkSend(client_ids, subject, body, template) {
 }
 
 router.post('/bulk', (req, res) => {
-  const { client_ids, subject, body, template } = req.body
+  const { client_ids, subject, body, template, all_emails } = req.body
   if (!Array.isArray(client_ids) || client_ids.length === 0) return res.status(400).json({ error: 'client_ids required' })
   // No recipient cap (Leon, 2026-11-24). The send loop is sequential either way, so a cap
   // only split the operator's work. Nothing here stops a full-list send: the audience the
   // composer passes in is the control.
   if (_bulkState.running) return res.json({ success: true, alreadyRunning: true, progress: _bulkState })
-  runBulkSend(client_ids, subject, body, template).catch(() => { _bulkState.running = false; _bulkState.finishedAt = new Date().toISOString() })
+  runBulkSend(client_ids, subject, body, template, !!all_emails).catch(() => { _bulkState.running = false; _bulkState.finishedAt = new Date().toISOString() })
   res.json({ success: true, started: true, total: client_ids.length })
 })
 

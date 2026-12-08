@@ -81,6 +81,7 @@ export default function DripCampaigns() {
 function DripEditor({ drip, templates, setTemplates, onClose, onSaved }) {
   const [name, setName] = useState(drip.name || '')
   const [description, setDescription] = useState(drip.description || '')
+  const [allEmails, setAllEmails] = useState(!!drip.all_emails)   // send to every address on the lead
   const [steps, setSteps] = useState(drip.steps || [newStep()])
   const [saving, setSaving] = useState(false)
   const [editingTplId, setEditingTplId] = useState(null)  // template being edited in place
@@ -96,7 +97,7 @@ function DripEditor({ drip, templates, setTemplates, onClose, onSaved }) {
   const save = async () => {
     if (!valid) { notify('Give the drip a name, and every email needs a subject + body (or a template).'); return }
     setSaving(true)
-    const payload = { name, description, steps: steps.map(s => ({ ...s, delay_days: Number(s.delay_days) || 0 })) }
+    const payload = { name, description, all_emails: allEmails, steps: steps.map(s => ({ ...s, delay_days: Number(s.delay_days) || 0 })) }
     try {
       if (drip.new) await authFetch('/api/drips', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
       else await authFetch(`/api/drips/${drip.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
@@ -110,6 +111,10 @@ function DripEditor({ drip, templates, setTemplates, onClose, onSaved }) {
         <div className="form-row">
           <label style={{ flex: 2 }}>Name<input value={name} onChange={e => setName(e.target.value)} placeholder="e.g. New Buyer Nurture (30 days)" /></label>
           <label style={{ flex: 3 }}>Description<input value={description} onChange={e => setDescription(e.target.value)} placeholder="Optional — what this sequence is for" /></label>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '4px 0 10px', fontSize: 15.5, color: 'var(--text-primary)', cursor: 'pointer' }} onClick={() => setAllEmails(v => !v)}>
+          <input type="checkbox" checked={allEmails} onChange={e => setAllEmails(e.target.checked)} onClick={e => e.stopPropagation()} style={{ width: 'auto' }} />
+          <span>Send to all of a lead's emails <span style={{ color: 'var(--text-muted)', fontSize: 14.5 }}>(main + other emails, e.g. both spouses on a combined profile)</span></span>
         </div>
 
         <div style={{ marginTop: 6 }}>

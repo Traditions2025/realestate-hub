@@ -12,7 +12,7 @@ import TemplatePicker from '../components/TemplatePicker'
 import { useColumnWidths, ResizeHandle, defaultWidthFor } from '../lib/columnResize'
 import { LEAD_STATUS_COLORS, PRIMARY_STATUSES, OTHER_STATUSES, ALL_STATUSES, formatStatus } from '../lib/leadStatus'
 import { useNavigate } from 'react-router-dom'
-import { saveClientsNav, loadClientsNav, consumeClientsReturn } from '../lib/clientsNav'
+import { saveClientsNav, loadClientsNav, consumeClientsReturn, markClientsReturn, peekClientsReturn } from '../lib/clientsNav'
 
 // Turn a bare mattsmithteam.com property link (pasted into an email) into a rich
 // listing card — photo + address + MLS — like the listing previews. URLs already
@@ -892,6 +892,8 @@ export default function Clients() {
   const [bulkEmailOpen, setBulkEmailOpen] = useState(false)
   const [bulkTextOpen, setBulkTextOpen] = useState(false)
   const [bulkEmailForm, setBulkEmailForm] = useState({ subject: '', body: '', template: '' })
+  // Send to every address on each lead, not only the main one (couple profiles; John, 2026-12-08)
+  const [bulkAllEmails, setBulkAllEmails] = useState(false)
   const [bulkComposerView, setBulkComposerView] = useState('wysiwyg') // 'wysiwyg' | 'html'
   const [bulkSending, setBulkSending] = useState(false)
   const [bulkProgress, setBulkProgress] = useState(null)
@@ -1076,15 +1078,25 @@ export default function Clients() {
   }
 
   const loadSeq = useRef(0)
+  // Coming back from a lead (John, 2026-12-08): reload as many rows as were showing, then put
+  // the scroll back, so the lead you opened is where you left it. Used by one load, then cleared.
+  const restoreRef = useRef(null)   // { loaded, scrollY }
   const load = () => {
     const seq = ++loadSeq.current
-    api.getClientsPaged(buildLoadParams()).then(({ rows, total }) => {
+    const restore = restoreRef.current
+    const params = buildLoadParams()
+    if (restore && restore.loaded > params.limit) params.limit = Math.min(restore.loaded, 1000)
+    api.getClientsPaged(params).then(({ rows, total }) => {
       if (seq !== loadSeq.current) return  // a newer filter change superseded this — ignore stale response
       setItems(rows)
       setTotalCount(total)
       setHasMore(rows.length < total)
       setFirstLoad(false)
       setLoadError(false)
+      if (restore && restoreRef.current === restore) {
+        restoreRef.current = null
+        if (restore.scrollY) setTimeout(() => { try { window.scrollTo(0, restore.scrollY) } catch {} }, 60)
+      }
     }).catch(() => { setFirstLoad(false); setLoadError(true) })
   }
 
@@ -1129,7 +1141,14 @@ export default function Clients() {
     return () => document.removeEventListener('click', close)
   }, [otherMenuOpen])
 
-  useEffect(() => { load(); setSelectedIds(new Set()) }, [filter, search, tab, pageSize, advFilters, sortBy, smartList])
+  const [restoreTick, setRestoreTick] = useState(0)   // bumped once by the return-from-lead restore
+  // When coming back from a lead, the mount load is skipped: the restore below sets the list
+  // and loads once, instead of loading the default list first and then the restored one.
+  const skipMountLoadRef = useRef(peekClientsReturn() && !window.location.search)
+  useEffect(() => {
+    if (skipMountLoadRef.current) { skipMountLoadRef.current = false; return }
+    load(); setSelectedIds(new Set())
+  }, [filter, search, tab, pageSize, advFilters, sortBy, smartList, restoreTick])
 
   const syncSierra = async (silent = false, statuses = 'Active,Prime,Watch,Pending') => {
     setSierraStatus('syncing')
@@ -1296,7 +1315,7 @@ export default function Clients() {
   // persist in localStorage, so only the list/search/filters + scroll need capturing here.
   const captureClientsNav = () => {
     const listName = activeListId ? ((savedLists || []).find(l => l.id === activeListId)?.name || 'Clients') : 'Clients'
-    const base = { backTo: '/clients', backLabel: listName, restore: { activeListId, search, advFilters }, scrollY: window.scrollY }
+    const base = { backTo: '/clients', backLabel: listName, restore: { activeListId, search, advFilters, tab, smartList, filter }, scrollY: window.scrollY, loaded: items.length }
     // Save the loaded ids SYNCHRONOUSLY first so Prev/Next always works, then upgrade to the FULL
     // matched set (e.g. all 68 FSBO across pages) in the background using the list's own filters.
     try { saveClientsNav({ ...base, ids: items.map(i => i.id) }) } catch {}
@@ -1309,24 +1328,42 @@ export default function Clients() {
       }).catch(() => {})
     } catch {}
   }
-  const openFullProfile = (id) => { try { captureClientsNav() } catch (e) { console.error('captureClientsNav', e) } navigate('/clients/' + id) }
+  // The return flag is set HERE, not only by the profile's "Back to Clients" button, so the
+  // browser Back button (and the sidebar) also bring the same list back (John, 2026-12-08).
+  const openFullProfile = (id) => { try { captureClientsNav(); markClientsReturn() } catch (e) { console.error('captureClientsNav', e) } navigate('/clients/' + id) }
   // Keep the profile's Prev/Next + Back context continuously in sync with the loaded list, so it
   // is ALWAYS populated (not dependent on the click handler running cleanly). ids = current list.
   useEffect(() => {
     if (!items || !items.length) return
     const listName = activeListId ? ((savedLists || []).find(l => l.id === activeListId)?.name || 'Clients') : 'Clients'
-    try { saveClientsNav({ ids: items.map(i => i.id), backTo: '/clients', backLabel: listName, restore: { activeListId, search, advFilters }, scrollY: window.scrollY }) } catch {}
-  }, [items, activeListId, search, advFilters, savedLists])
-  // When returning from a profile via "Back to Clients", restore the prior list state once.
+    // scrollY / loaded are NOT refreshed here: this runs when the list changes, and the click
+    // that opens a lead (captureClientsNav) records where the reader actually was.
+    try {
+      const prev = loadClientsNav() || {}
+      saveClientsNav({ ids: items.map(i => i.id), backTo: '/clients', backLabel: listName, restore: { activeListId, search, advFilters, tab, smartList, filter }, scrollY: prev.scrollY || 0, loaded: prev.loaded || items.length })
+    } catch {}
+  }, [items, activeListId, search, advFilters, savedLists, tab, smartList, filter])
+  // Coming back from a lead (Back button, browser Back or the sidebar), restore the list once:
+  // tab, smart list, saved list, search, filters, how many rows were loaded and the scroll.
+  // A link that names its own list (?smart= / ?tab= / ?list= / ?open=) wins over this.
   useEffect(() => {
     if (!consumeClientsReturn()) return
-    const nav = loadClientsNav(); if (!nav?.restore) return
-    if (nav.restore.activeListId != null) setActiveListId(nav.restore.activeListId)
-    if (typeof nav.restore.search === 'string') setSearch(nav.restore.search)
+    if (window.location.search) return
+    const nav = loadClientsNav()
+    // Nothing usable to restore (or a stale visit): load the normal list, since the mount
+    // load was skipped for this return.
+    if (!nav?.restore || (nav.savedAt && Date.now() - nav.savedAt > 3 * 3600 * 1000)) { setRestoreTick(t => t + 1); return }
+    const r = nav.restore
+    restoreRef.current = { loaded: Number(nav.loaded) || 0, scrollY: Number(nav.scrollY) || 0 }
+    if (r.activeListId != null) setActiveListId(r.activeListId)
+    if (typeof r.search === 'string') setSearch(r.search)
+    if (typeof r.tab === 'string') setTab(r.tab)
+    if (r.smartList !== undefined) setSmartList(r.smartList)
+    if (r.filter && JSON.stringify(r.filter) !== JSON.stringify(filter)) setFilter(r.filter)
     // Only when they differ: a restored copy is always a NEW object, so setting an identical one
     // re-ran the filter effect and fetched the same list again.
-    if (nav.restore.advFilters && JSON.stringify(nav.restore.advFilters) !== JSON.stringify(advFilters)) setAdvFilters(nav.restore.advFilters)
-    if (nav.scrollY) setTimeout(() => { try { window.scrollTo(0, nav.scrollY) } catch {} }, 400)
+    if (r.advFilters && JSON.stringify(r.advFilters) !== JSON.stringify(advFilters)) setAdvFilters(r.advFilters)
+    setRestoreTick(t => t + 1)   // one load with the restore applied, whatever changed
   }, [])
 
   const openDetail = async (id) => {
@@ -1773,6 +1810,7 @@ export default function Clients() {
           subject: bulkEmailForm.subject,
           body: bulkEmailForm.body,
           template: bulkEmailForm.template,
+          all_emails: bulkAllEmails,
         }),
       })
       const d = await r.json()
@@ -4032,6 +4070,10 @@ export default function Clients() {
         <form onSubmit={reviewBulkEmail}>
           <div style={{padding: '10px 14px', background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: 6, fontSize: 15.5, marginBottom: 12}}>
             ⚠️ This will send to {selectedIds.size} clients. Opt-outs and invalid emails will be skipped automatically.
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 12px', fontSize: 15.5, color: 'var(--text-primary)', cursor: 'pointer' }} onClick={() => setBulkAllEmails(v => !v)}>
+            <input type="checkbox" checked={bulkAllEmails} onChange={e => setBulkAllEmails(e.target.checked)} onClick={e => e.stopPropagation()} style={{ width: 'auto' }} />
+            <span>Send to all of each lead's emails <span style={{ color: 'var(--text-muted)', fontSize: 14.5 }}>(main + other emails, e.g. both spouses on a combined profile)</span></span>
           </div>
           {/* Searchable template field (John, 2026-12-08): the long <select> meant scrolling to
               find a template. A <div>, not a <label>: a label would re-click the picker's button

@@ -668,6 +668,9 @@ export async function initDb() {
   // Opt-in per campaign (Fix It or Skip It, 2026-09-21): ANY inbound message from an
   // enrolled lead pauses the drip so a human owns the conversation.
   try { db.run('ALTER TABLE drip_campaigns ADD COLUMN pause_on_reply INTEGER DEFAULT 0') } catch {}
+  // Send every step to all of a lead's emails (main + alt_emails), for couple profiles
+  // (John, 2026-12-08). Off unless turned on per campaign.
+  try { db.run('ALTER TABLE drip_campaigns ADD COLUMN all_emails INTEGER DEFAULT 0') } catch {}
   // A campaign that SITS ALONGSIDE the others instead of competing with them. The default
   // is still one drip per lead; this is the documented exception, and it belongs to the
   // CAMPAIGN rather than to whoever happens to be enrolling.

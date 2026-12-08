@@ -13,6 +13,8 @@ export function loadClientsNav() {
 }
 // Set just before navigating back to /clients, so the list restores its exact prior state once.
 export function markClientsReturn() { try { sessionStorage.setItem(RETURN_FLAG, '1') } catch {} }
+// Whether a return is pending, without clearing it.
+export function peekClientsReturn() { try { return sessionStorage.getItem(RETURN_FLAG) === '1' } catch { return false } }
 export function consumeClientsReturn() {
   try { const v = sessionStorage.getItem(RETURN_FLAG); sessionStorage.removeItem(RETURN_FLAG); return v === '1' } catch { return false }
 }

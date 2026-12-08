@@ -246,7 +246,8 @@ async function advanceDrip(enr) {
   const prior = db.get('SELECT * FROM drip_executions WHERE idempotency_key = ?', [key])
   if (!prior || prior.status !== 'success') {
     try {
-      const res = await sendSequenceEmail(client, step, `drip_${enr.drip_id}`)
+      // The campaign's "send to all of a lead's emails" setting rides along with the step.
+      const res = await sendSequenceEmail(client, drip.all_emails ? { ...step, all_emails: true } : step, `drip_${enr.drip_id}`)
       const status = res.ok ? 'success' : 'success' // a skip (opt-out) still advances; recorded with reason
       if (prior) db.run('UPDATE drip_executions SET status=?, sent_at=?, error=? WHERE id=?', [status, nowIso(), res.ok ? null : res.reason, prior.id])
       else db.run('INSERT INTO drip_executions (enrollment_id, drip_id, step_index, idempotency_key, status, error) VALUES (?,?,?,?,?,?)', [enr.id, enr.drip_id, idx, key, status, res.ok ? null : res.reason])
@@ -380,17 +381,18 @@ router.get('/:id', (req, res) => {
 })
 router.post('/', (req, res) => {
   const b = req.body || {}
-  const r = db.run('INSERT INTO drip_campaigns (name, description, steps, pause_on_reply) VALUES (?,?,?,?)',
-    [b.name || 'Untitled drip', b.description || null, JSON.stringify(b.steps || []), b.pause_on_reply ? 1 : 0])
+  const r = db.run('INSERT INTO drip_campaigns (name, description, steps, pause_on_reply, all_emails) VALUES (?,?,?,?,?)',
+    [b.name || 'Untitled drip', b.description || null, JSON.stringify(b.steps || []), b.pause_on_reply ? 1 : 0, b.all_emails ? 1 : 0])
   res.status(201).json({ id: r.lastInsertRowid })
 })
 router.put('/:id', (req, res) => {
   const b = req.body || {}
   const cur = db.get('SELECT * FROM drip_campaigns WHERE id=?', [Number(req.params.id)])
   if (!cur) return res.status(404).json({ error: 'Drip not found' })
-  db.run("UPDATE drip_campaigns SET name=?, description=?, steps=?, pause_on_reply=?, updated_at=datetime('now') WHERE id=?",
+  db.run("UPDATE drip_campaigns SET name=?, description=?, steps=?, pause_on_reply=?, all_emails=?, updated_at=datetime('now') WHERE id=?",
     [b.name ?? cur.name, b.description ?? cur.description, JSON.stringify(b.steps ?? parse(cur.steps, [])),
-     b.pause_on_reply === undefined ? (cur.pause_on_reply || 0) : (b.pause_on_reply ? 1 : 0), Number(req.params.id)])
+     b.pause_on_reply === undefined ? (cur.pause_on_reply || 0) : (b.pause_on_reply ? 1 : 0),
+     b.all_emails === undefined ? (cur.all_emails || 0) : (b.all_emails ? 1 : 0), Number(req.params.id)])
   res.json({ success: true })
 })
 router.delete('/:id', (req, res) => {
