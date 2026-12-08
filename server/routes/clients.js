@@ -444,7 +444,10 @@ export function buildClientFilter(q) {
   if (q.email_statuses) {
     const arr = Array.isArray(q.email_statuses) ? q.email_statuses : q.email_statuses.split(',').filter(Boolean)
     if (arr.length) {
-      where += ' AND email_status IN (' + arr.map(() => '?').join(',') + ')'
+      // A blank status counts as Unknown (John, 2026-12-08): about 160 leads have none, including
+      // every lead whose bad address was replaced, and an IN list can never match a blank.
+      const blank = arr.includes('Unknown') ? " OR email_status IS NULL OR email_status = ''" : ''
+      where += ' AND (email_status IN (' + arr.map(() => '?').join(',') + ')' + blank + ')'
       params.push(...arr)
     }
   }
@@ -1920,7 +1923,9 @@ router.put('/:id', async (req, res) => {
     if ('email' in fields && em(fields.email) && before && em(fields.email) !== em(before.email)) {
       const row = db.get('SELECT email_status FROM clients WHERE id = ?', [cid])
       if (row && row.email_status === 'WrongAddress') {
-        db.run('UPDATE clients SET email_status = NULL, updated_at = ? WHERE id = ?', [new Date().toISOString(), cid])
+        // 'Unknown', not blank (John, 2026-12-08): the new address is simply not proven yet, and a
+        // blank status fell out of every Email Status filter and out of Home Value enrollment.
+        db.run("UPDATE clients SET email_status = 'Unknown', updated_at = ? WHERE id = ?", [new Date().toISOString(), cid])
         logActivity('updated', 'client', cid, 'Bad-address block cleared - email replaced (the bounce belonged to the old address; the new one will be proven by its own first send)')
       }
     }

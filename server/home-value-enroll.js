@@ -150,7 +150,8 @@ export function homeValueEligibility(c, ctx = {}) {
   const email = String(c.email || '').trim()
   if (!email || /notvalidemail/i.test(email)) return 'no real email'
   if (isMarketingBlocked(c)) return 'opted out of marketing email'
-  const es = String(c.email_status || '').trim().toLowerCase()
+  // A blank status is treated as Unknown: not yet proven, but not a bad address either.
+  const es = String(c.email_status || '').trim().toLowerCase() || 'unknown'
   // A Sierra 'OptedOut' that was only about listing alerts is not an opt-out from us.
   if (!ALLOWED_EMAIL_STATUS.has(es) && !(es === 'optedout' && isSierraOptOut(c))) return `email status ${c.email_status || '(blank)'}`
 
