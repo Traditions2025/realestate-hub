@@ -5,7 +5,7 @@ import { createLiveStream } from '../lib/liveStream'
 import { EMAIL_MAX_FILES, EMAIL_ACCEPT, readEmailAttachments, attachPayload, FileChip, EmailAttachBar, attachmentLabel } from '../components/emailAttachments.jsx'
 import DeliveryStatus from '../components/DeliveryStatus.jsx'
 import Endpoints from '../components/Endpoints.jsx'
-import React, { useState, useEffect, useCallback, useRef } from 'react'
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { authFetch, isAbortError } from '../api'
 import { phoneD10, phoneLabelMap } from './Clients'
@@ -231,6 +231,47 @@ const fmtDate = (iso) => {
   const sameDay = d.toDateString() === now.toDateString()
   return sameDay ? d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
     : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+}
+
+// Open a conversation at its newest message, not its oldest (John, 2026-12-07).
+// Messages run oldest to newest, so the pane jumps to the end when a conversation opens
+// and when a new message arrives while the reader is at the end; once they scroll up to
+// read history it leaves them there. "The end" is the bottom, or the first line of the
+// newest message when that message is taller than the pane (a long email). Photos, email
+// frames and link previews finish loading after the first jump, so for a few seconds
+// each size change re-pins, as long as the reader has not scrolled away.
+function latestTop(box) {
+  const bottom = box.scrollHeight - box.clientHeight
+  const last = box.lastElementChild
+  if (!last) return bottom
+  const start = box.scrollTop + last.getBoundingClientRect().top - box.getBoundingClientRect().top - 16
+  return Math.max(0, Math.min(bottom, start))
+}
+function useOpenAtLatest(key, lastId) {
+  const boxRef = useRef(null)
+  const stick = useRef(true)
+  const seenKey = useRef(null)
+  const settleUntil = useRef(0)
+  useLayoutEffect(() => {
+    if (seenKey.current !== key) { seenKey.current = key; stick.current = true }
+    const box = boxRef.current
+    if (!box || !stick.current) return
+    box.scrollTop = latestTop(box)
+    settleUntil.current = Date.now() + 4000
+  }, [key, lastId])
+  useEffect(() => {
+    const box = boxRef.current
+    if (!box) return
+    const onScroll = () => { stick.current = box.scrollTop >= latestTop(box) - 150 }
+    box.addEventListener('scroll', onScroll)
+    let ro = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => { if (stick.current && Date.now() < settleUntil.current) box.scrollTop = latestTop(box) })
+      for (const el of box.children) ro.observe(el)
+    }
+    return () => { box.removeEventListener('scroll', onScroll); if (ro) ro.disconnect() }
+  }, [key, lastId])
+  return boxRef
 }
 
 export default function Inbox() {
@@ -489,6 +530,7 @@ export default function Inbox() {
   const shownThread = filteredThread.filter((m, i) => m.channel !== 'email' || i >= anchorEmailIdx)
   const lastShown = shownThread.length ? shownThread[shownThread.length - 1] : (thread.length ? thread[thread.length - 1] : null)
   const replyChannel = lastShown && lastShown.channel === 'text' ? 'text' : 'email'
+  const threadBoxRef = useOpenAtLatest(sel, shownThread.length ? shownThread[shownThread.length - 1].id : null)
   // Load templates for the reply channel when the composer is open.
   useEffect(() => {
     if (!replyOpen) return
@@ -791,7 +833,7 @@ export default function Inbox() {
                 </select>
                 <button className="btn btn-sm btn-secondary" onClick={() => closeThread(sel)}>Close</button>
               </div>
-              <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', minWidth: 0, padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div ref={threadBoxRef} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', minWidth: 0, padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
                 {hiddenEmails > 0 && (
                   <a href={'/clients/' + sel} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return; e.preventDefault(); navigate('/clients/' + sel) }}
                     style={{ alignSelf: 'center', fontSize: 14.5, color: 'var(--text-muted)', textDecoration: 'none', border: '1px dashed var(--border)', borderRadius: 999, padding: '4px 14px' }}>
@@ -829,7 +871,9 @@ export default function Inbox() {
                     // horizontal scrollbar. This caps everything to the frame width.
                     const frameHtml = isHtml ? EMAIL_FIT_CSS + html : html
                     return (
-                      <div key={m.id} style={{ border: '1px solid var(--border)', borderRadius: 10, overflow: 'hidden' }}>
+                      // flexShrink 0: with overflow hidden this card could be squeezed to a
+                      // thin line under a long text history (John, 2026-12-07).
+                      <div key={m.id} style={{ border: '1px solid var(--border)', borderRadius: 10, overflow: 'hidden', flexShrink: 0 }}>
                         <div onClick={total > 1 ? toggle : undefined} title={total > 1 ? 'Click to collapse' : undefined} style={{ padding: '8px 12px', background: 'var(--bg-secondary)', borderBottom: '1px solid var(--border)', fontSize: 14.5, color: 'var(--text-muted)', cursor: total > 1 ? 'pointer' : 'default' }}>
                           <span style={{ color: meta.color, fontVariantEmoji: 'text' }}>{meta.icon}</span> {out ? `You → ${m.contact_name}` : `${m.contact_name} → You`} · {fmtDate(m.occurred_at)}
                           {m.subject && <span style={{ fontWeight: 700, color: 'var(--text-primary)', marginLeft: 8 }}>{m.subject}</span>}
@@ -1302,6 +1346,7 @@ function GroupPane({ sel, onClose }) {
   const load = React.useCallback((signal) => authFetch('/api/inbox/group-thread?sid=' + encodeURIComponent(sel.sid), { signal }).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : [])), [sel.sid])
   const refresh = usePoller(load, { interval: 20000, immediate: false })
   React.useEffect(() => { refresh() }, [load, refresh])
+  const boxRef = useOpenAtLatest(sel.sid, rows.length ? rows[rows.length - 1].id : null)
   const send = async () => {
     if (!reply.trim()) return; setSending(true)
     try { const d = await authFetch('/api/inbox/group-reply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversation_sid: sel.sid, body: reply.trim() }) }).then(r => r.json()); if (d.success) { setReply(''); refresh() } else notify(d.error || 'Reply failed') }
@@ -1327,7 +1372,7 @@ function GroupPane({ sel, onClose }) {
         <button className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={onClose}>Close</button>
       </div>
       {participants.length > 0 && <div style={{ padding: '6px 16px', fontSize: 14.5, color: 'var(--text-muted)', borderBottom: '1px solid var(--border)' }}>Recipients: {participants.join(', ')}</div>}
-      <div style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div ref={boxRef} style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
         {rows.map(m => {
           const out = m.direction === 'outgoing'
           return (
@@ -1377,6 +1422,7 @@ function UnknownPane({ sel, onClose, onLinked }) {
   const fetchRows = React.useCallback((signal) => authFetch('/api/inbox/unknown-thread?key=' + encodeURIComponent(sel.key), { signal }).then(r => r.json()).then(d => setRows(Array.isArray(d) ? d : [])), [sel.key])
   const load = usePoller(fetchRows, { interval: 15000, immediate: false })
   React.useEffect(() => { load() }, [fetchRows, load])
+  const boxRef = useOpenAtLatest(sel.key, rows.length ? rows[rows.length - 1].id : null)
   React.useEffect(() => {
     if (q.trim().length < 2) { setResults([]); return }
     const t = setTimeout(() => authFetch('/api/inbox/contacts?q=' + encodeURIComponent(q.trim())).then(r => r.json()).then(d => setResults(Array.isArray(d) ? d : [])).catch(() => {}), 200)
@@ -1420,7 +1466,7 @@ function UnknownPane({ sel, onClose, onLinked }) {
         <span style={{ fontSize: 14.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.03em', color: '#fff', background: '#f59e0b', padding: '1px 6px', borderRadius: 4 }}>Unknown</span>
         <button className="btn btn-sm btn-secondary" style={{ marginLeft: 'auto' }} onClick={onClose}>Close</button>
       </div>
-      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div ref={boxRef} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
         {rows.length === 0 ? <div style={{ color: 'var(--text-muted)' }}>No messages.</div> : rows.map(m => {
           const meta = chMeta(m.channel)
           const out = m.direction === 'outgoing'
