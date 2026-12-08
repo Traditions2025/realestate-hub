@@ -4018,8 +4018,15 @@ export default function Clients() {
           <div style={{padding: '10px 14px', background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: 6, fontSize: 15.5, marginBottom: 12}}>
             ⚠️ This will send to {selectedIds.size} clients. Opt-outs and invalid emails will be skipped automatically.
           </div>
-          <label>Template<select value={bulkEmailForm.template} onChange={async e => {
-            const v = e.target.value
+          {/* Searchable template field (John, 2026-12-08): the long <select> meant scrolling to
+              find a template. A <div>, not a <label>: a label would re-click the picker's button
+              when a result inside it is clicked. */}
+          <div className="tpl-field" style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 14.5, fontWeight: 500, color: 'var(--text-muted)' }}>Template
+          <TemplatePicker field
+            label={bulkEmailForm.template === '__homes__' ? "🏡 Homes They Viewed (each recipient's own listings)" : (emailTemplates.find(x => String(x.id) === String(bulkEmailForm.template))?.name || 'Custom (no template)')}
+            templates={[{ id: '', name: 'Custom (no template)', special: true }, { id: '__homes__', name: "🏡 Homes They Viewed (each recipient's own listings)", special: true }, ...emailTemplates]}
+            onPick={async picked => {
+            const v = picked.id
             setBulkComposerView('wysiwyg')
             if (v === '__homes__') {
               // Load the editable "Homes They Viewed" wording — each recipient's own
@@ -4036,11 +4043,7 @@ export default function Clients() {
             const t = emailTemplates.find(x => x.id === v)
             if (t) setBulkEmailForm({ subject: t.subject, body: ensureHtmlBody(t.body), template: t.id })
             else setBulkEmailForm(p => ({ ...p, template: '' }))
-          }}>
-            <option value="">Custom (no template)</option>
-            <option value="__homes__">🏡 Homes They Viewed (each recipient's own listings)</option>
-            {emailTemplates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-          </select></label>
+          }} /></div>
           <label>Subject<input value={bulkEmailForm.subject} onChange={e => setBulkEmailForm(p => ({ ...p, subject: e.target.value }))} required /></label>
           <div style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4}}>
             <span style={{fontSize: 15.5, fontWeight: 500}}>Message</span>
@@ -4135,8 +4138,12 @@ export default function Clients() {
       <Modal open={emailModalOpen} onClose={() => setEmailModalOpen(false)} title={`Email ${detail?.first_name || ''} ${detail?.last_name || ''}`} wide>
         <form onSubmit={sendEmail}>
           <label>To<input value={detail?.email || ''} disabled /></label>
-          <label>Template<select value={emailForm.template} disabled={draftingPropEmail} onChange={e => {
-            const v = e.target.value
+          <div className="tpl-field" style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 14.5, fontWeight: 500, color: 'var(--text-muted)' }}>Template
+          <TemplatePicker field disabled={draftingPropEmail}
+            label={emailForm.template === '__homes__' ? '🏡 Homes They Viewed' : (emailTemplates.find(x => String(x.id) === String(emailForm.template))?.name || 'Custom (no template)')}
+            templates={[{ id: '', name: 'Custom (no template)', special: true }, ...(detail?.fub_person_id ? [{ id: '__homes__', name: '🏡 Homes They Viewed', special: true }] : []), ...emailTemplates]}
+            onPick={picked => {
+            const v = picked.id
             if (v === '__homes__') { draftViewedPropertiesEmail(); return }
             const t = emailTemplates.find(x => x.id === v)
             if (t && detail) {
@@ -4146,11 +4153,7 @@ export default function Clients() {
             } else {
               setEmailForm(p => ({ ...p, template: '' }))
             }
-          }}>
-            <option value="">Custom (no template)</option>
-            {detail?.fub_person_id && <option value="__homes__">🏡 Homes They Viewed</option>}
-            {emailTemplates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-          </select></label>
+          }} /></div>
           {draftingPropEmail && <p style={{fontSize: 14.5, color: 'var(--text-muted)', margin: '2px 0'}}>Building “Homes They Viewed”…</p>}
           <label>Subject
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>

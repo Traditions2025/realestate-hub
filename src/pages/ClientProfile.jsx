@@ -7,6 +7,7 @@ import { authFetch } from '../api'
 import { EmailAttachBar, attachPayload, attachmentLabel } from '../components/emailAttachments.jsx'
 import { centralKey, stampKey, newestFirst } from '../lib/timeline-order.js'
 import TemplatePicker from '../components/TemplatePicker'
+import RichTextEditor from '../components/RichTextEditor'
 import {
   InlineName, InlineField, QuickAddTask, AiIsaCard,
   InlineTextComposer, COMM_META, commToText, stripQuotedDisplay, fmtCommWhen, fmtDur, recUrl, SIERRA_STATUSES,
@@ -1442,6 +1443,21 @@ function EmailComposer({ client, onClose, onSent, initial }) {
   }, [])
   const stripHtml = (s) => String(s || '').replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
   const withSig = (t) => /\{\{\s*signature\s*\}\}/i.test(t) ? t : t + DEFAULT_BODY
+  // A template with pictures, video, links or tables is kept as HTML and edited in the
+  // visual editor (John, 2026-12-08). Turning it into plain text is what dropped the
+  // BombBomb video from a holiday email: only the words survived.
+  const [rich, setRich] = useState(false)
+  const isRichTemplate = (html) => /<(img|a\s|table|iframe|video)\b/i.test(String(html || ''))
+  const pickTemplate = (t) => {
+    if (t.subject) setSubject(t.subject)
+    if (isRichTemplate(t.body)) {
+      const html = String(t.body || '')
+      setRich(true)
+      setBody(/\{\{\s*signature\s*\}\}/i.test(html) ? html : html + '<p><br></p><p>{{signature}}</p>')
+    } else { setRich(false); setBody(withSig(stripHtml(t.body))) }
+  }
+  // In the visual editor the body is already HTML; in the text box, line breaks become <br>.
+  const outgoingBody = () => rich ? body : body.replace(/\n/g, '<br>')
   // Insert a token at the caret (or replace the selection), keeping focus.
   const insertToken = (tok) => {
     const ta = taRef.current
@@ -1463,6 +1479,7 @@ function EmailComposer({ client, onClose, onSent, initial }) {
   const useSuggested = () => {
     const s = aiSug?.suggestion; if (!s) return
     if (s.subject) setSubject(s.subject)
+    setRich(false)
     setBody(withSig(String(s.body || '').trimEnd()))
   }
   // Adjust the suggestion (tone buttons + free-text context) — same /ai/adjust flow as the Inbox.
@@ -1479,7 +1496,7 @@ function EmailComposer({ client, onClose, onSent, initial }) {
   const doPreview = async () => {
     setPreviewing(true)
     try {
-      const r = await authFetch('/api/email/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client_id: client.id, subject, body: body.replace(/\n/g, '<br>') }) })
+      const r = await authFetch('/api/email/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client_id: client.id, subject, body: outgoingBody() }) })
       setPreview(await r.json())
     } catch (e) { notify('Preview failed: ' + e.message) } finally { setPreviewing(false) }
   }
@@ -1489,7 +1506,7 @@ function EmailComposer({ client, onClose, onSent, initial }) {
     if (!stripHtml(body).trim() && !files.length) return
     setSending(true)
     try {
-      const r = await authFetch('/api/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client_id: client.id, to_email: toEmail || undefined, subject: subject || '(no subject)', body: body.replace(/\n/g, '<br>'), attachments: attachPayload(files) }) })
+      const r = await authFetch('/api/email/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client_id: client.id, to_email: toEmail || undefined, subject: subject || '(no subject)', body: outgoingBody(), attachments: attachPayload(files) }) })
       const d = await r.json().catch(() => ({}))
       if (r.ok && d.success !== false) {
         // Say what actually went, attachment included. This composer used to close in
@@ -1515,13 +1532,13 @@ function EmailComposer({ client, onClose, onSent, initial }) {
         ) : (
           <span style={{ fontSize: 14.5, color: 'var(--text-muted)' }}>To: {client.email}</span>
         )}
-        <TemplatePicker templates={templates} onPick={t => { if (t.subject) setSubject(t.subject); setBody(withSig(stripHtml(t.body))) }} />
-        <select value="" onChange={e => { if (e.target.value) { insertToken(e.target.value); e.target.value = '' } }}
+        <TemplatePicker templates={templates} onPick={pickTemplate} />
+        {!rich && <select value="" onChange={e => { if (e.target.value) { insertToken(e.target.value); e.target.value = '' } }}
           title="Insert a merge field at the cursor"
           style={{ fontSize: 14.5, padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg-primary,#fff)', color: 'var(--text-primary)' }}>
           <option value="">+ Insert field…</option>
           {fields.map(f => <option key={f.token} value={f.token}>{f.label}</option>)}
-        </select>
+        </select>}
       </div>
       <div style={{ marginBottom: 6 }}>
         <button className="btn btn-sm" style={{ color: '#7c3aed', borderColor: 'rgba(124,58,237,.4)' }}
@@ -1574,7 +1591,14 @@ function EmailComposer({ client, onClose, onSent, initial }) {
         )}
       </div>
       <input value={subject} onChange={e => setSubject(e.target.value)} placeholder="Subject" style={inputStyle} />
-      <textarea ref={taRef} value={body} onChange={e => setBody(e.target.value)} rows={7} placeholder="Write your email…" style={{ width: '100%', padding: 9, fontSize: 15.5, lineHeight: 1.5, resize: 'vertical', fontFamily: 'inherit' }} />
+      {rich
+        ? <div style={{ background: 'var(--bg-primary,#fff)' }}><RichTextEditor value={body} onChange={setBody} minHeight={220} /></div>
+        : <textarea ref={taRef} value={body} onChange={e => setBody(e.target.value)} rows={7} placeholder="Write your email…" style={{ width: '100%', padding: 9, fontSize: 15.5, lineHeight: 1.5, resize: 'vertical', fontFamily: 'inherit' }} />}
+      {rich && (
+        <div style={{ fontSize: 14.5, color: 'var(--text-muted)', marginTop: 4 }}>
+          This template has pictures, video or links, so it is shown as it will look. <button type="button" className="btn btn-sm" onClick={() => { setRich(false); setBody(withSig(stripHtml(body))) }}>Switch to plain text</button>
+        </div>
+      )}
       <div style={{ fontSize: 14.5, color: 'var(--text-muted)', marginTop: 4 }}>
         Fields like <code>{'{{first_name}}'}</code> and <code>{'{{signature}}'}</code> fill in automatically when the email is sent. Use Preview to see the final version for {client.first_name || 'this lead'}.
       </div>
