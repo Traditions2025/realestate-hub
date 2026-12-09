@@ -516,11 +516,34 @@ export async function runCxSweep() {
   } finally { sweeping = false }
 }
 
-async function sendNextForEnrollment(en) {
+// Has the lead's CURRENT number ever received a campaign text? Counts every campaign
+// send to these digits except ones the carrier reported as failed/undelivered (a send
+// still 'queued' or 'sent' is assumed to have arrived, so nobody gets the intro twice).
+export function currentNumberReached(clientId, phone) {
+  const want = String(phone || '').replace(/\D/g, '').slice(-10)
+  if (want.length < 10) return false
+  const rows = db.all(`SELECT co.to_addr, co.delivery_status FROM cx_campaign_log l
+                       JOIN communications co ON co.id = l.comm_id
+                       WHERE l.client_id=? AND l.event='sent'`, [clientId])
+  return rows.some(r => String(r.to_addr || '').replace(/\D/g, '').slice(-10) === want
+    && !['failed', 'undelivered'].includes(String(r.delivery_status || '').toLowerCase()))
+}
+
+export async function sendNextForEnrollment(en) {
   const c = db.get('SELECT * FROM clients WHERE id=?', [en.client_id])
   const days = daysSinceOffMarket(c || {})
   const bucket = ageBucket(days)
-  const attempt = (en.attempt_count || 0) + 1
+  let attempt = (en.attempt_count || 0) + 1
+  // A follow-up only makes sense to a number that got the intro (John, 2026-12-09: Heidi
+  // Martin's corrected number got "Just wanted to follow up on my message..." with no
+  // first message and no name). If this number never received a campaign text, start
+  // over at the intro, however the lead got back here (hourly sign-up, Re-enroll, or a
+  // number changed mid-campaign).
+  if (attempt > 1 && c && !currentNumberReached(en.client_id, c.phone)) {
+    db.run('UPDATE cx_campaign SET attempt_count=0, last_angle=NULL, updated_at=? WHERE client_id=?', [nowIso(), en.client_id])
+    logCx(en.client_id, 'restarted', { suppression_reason: `this number never got a campaign text: starting at the intro (was at ${en.attempt_count || 0} sent)` })
+    attempt = 1
+  }
   const base = { message_number: attempt, off_market_date: c?.off_market_date || null, days_since_off_market: days, age_bucket: bucket }
 
   const ver = await evaluateEligibility(c)
