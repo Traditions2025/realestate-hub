@@ -641,6 +641,15 @@ export async function resumeCampaign(clientId, opts = {}) {
   if (!ver.ok) return { ok: false, reason: `${ver.code}: ${ver.detail}` }
   db.run("UPDATE cx_campaign SET status='active', next_send_at=?, stop_reason=NULL, stopped_at=NULL, updated_at=? WHERE client_id=?",
     [toWeekday(new Date()).toISOString(), nowIso(), clientId])
+  // Start over (John, 2026-12-09): after a number is corrected, Re-enroll would carry on
+  // at text #2, a follow-up to an intro the new number never got. Resetting the count
+  // makes the next send the age-matched intro again. Same checks as Resume above.
+  if (opts.restart) {
+    db.run('UPDATE cx_campaign SET attempt_count=0, last_sent_at=NULL, last_angle=NULL, response_comm_id=NULL, response_at=NULL, response_class=NULL, updated_at=? WHERE client_id=?',
+      [nowIso(), clientId])
+    logCx(clientId, 'restarted', { suppression_reason: `started over from text #1 (was at ${en.attempt_count || 0} sent)` })
+    return { ok: true, restarted: true }
+  }
   logCx(clientId, 'resumed', {})
   return { ok: true }
 }

@@ -55,6 +55,14 @@ router.post('/:clientId/resume', async (req, res) => {
     res.json(r)
   } catch (e) { res.status(500).json({ error: e.message }) }
 })
+// Start over: back to text #1 (the intro), e.g. after a phone number is corrected.
+router.post('/:clientId/restart', async (req, res) => {
+  try {
+    const r = await resumeCampaign(Number(req.params.clientId), { restart: true, override: req.body?.override === true || req.query.override === '1' })
+    if (r?.ok) kickSweep()
+    res.json(r)
+  } catch (e) { res.status(500).json({ error: e.message }) }
+})
 router.post('/:clientId/remove', (req, res) => {
   try { res.json(removeFromCampaign(Number(req.params.clientId))) } catch (e) { res.status(500).json({ error: e.message }) }
 })

@@ -605,6 +605,7 @@ function CxCampaignCard({ cid, client }) {
           <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
             {st.status === 'active' && <button className="btn btn-sm" disabled={busy} onClick={() => act('pause')}>⏸ Pause</button>}
             {(st.status === 'paused' || st.status === 'ineligible' || st.status === 'response_received' || st.status === 'removed') && <button className="btn btn-sm" disabled={busy} onClick={() => act('resume')}>▶ {st.status === 'paused' ? 'Resume' : 'Re-enroll'}</button>}
+            {(st.attempt_count || 0) > 0 && <button className="btn btn-sm" disabled={busy} title="Begin again at text #1 (the intro), e.g. after fixing the phone number" onClick={async () => { if (await confirmDialog(`Start this lead over at text #1? The intro text goes to ${client.phone || 'their number'} at the next weekday slot, and the campaign continues from there.`)) act('restart') }}>↺ Start over</button>}
             {st.status !== 'removed' && <button className="btn btn-sm" disabled={busy} onClick={ async () => { if (await confirmDialog('Remove this lead from the campaign?')) act('remove') }} style={{ color: '#ef4444' }}>Remove</button>}
             {(st.log || []).length > 0 && <button className="btn btn-sm" onClick={() => setShowLog(v => !v)}>{showLog ? 'Hide log' : `Log (${st.log.length})`}</button>}
           </div>
