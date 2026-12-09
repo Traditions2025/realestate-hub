@@ -10,6 +10,15 @@ import { isUsHoliday } from './holidays.js'
 const nowIso = () => new Date().toISOString()
 const last10 = (p) => String(p || '').replace(/\D/g, '').slice(-10)
 
+// Who queued it. Automations stamp a system key (home_value_intake, cx_connect,
+// fsbo_offmarket); the Inbox and profile composers stamp the person's name ("John").
+// No stamp, or anything shaped like a system key, counts as automated so the cautious
+// rule applies to it.
+export function isPersonScheduled(s) {
+  const by = String(s?.created_by || '').trim()
+  return !!by && !/^[a-z0-9]+(_[a-z0-9]+)+$/.test(by)
+}
+
 // Send ONE scheduled row now (used by the minute tick when due, and by "Send now"). Re-checks
 // compliance at send time. Returns { ok, sent?, comm_id?, error? / skipped? }.
 export async function sendScheduledRow(s) {
@@ -35,8 +44,12 @@ export async function sendScheduledRow(s) {
         return { ok: false, skipped: 'past client - email only' }
       }
     }
-    // Collision guard (light): don't fire over a live AI/human handoff.
-    if (c) {
+    // Collision guard (light): don't fire an AUTOMATED text over a live AI/human handoff.
+    // A text a person scheduled IS the human handling the lead, so it goes out (John,
+    // 2026-12-09: Sara Mosher's scheduled text would have been canceled because John
+    // had been texting her by hand).
+    const byPerson = isPersonScheduled(s)
+    if (c && !byPerson) {
       const st = db.get('SELECT ai_state FROM ai_lead_state WHERE client_id=?', [c.id])
       const pendingAi = db.get("SELECT id FROM ai_scheduled_actions WHERE client_id=? AND state='pending' LIMIT 1", [c.id])
       if ((st && ['HUMAN_TAKEOVER', 'HUMAN_HANDOFF_REQUIRED'].includes(st.ai_state)) || pendingAi) {
@@ -54,6 +67,10 @@ export async function sendScheduledRow(s) {
         c ? `c${c.id}_text` : `u_${last10(phone)}`, 'read', media.length ? 1 : 0, media.length ? JSON.stringify(media) : null, r.status || 'queued',
         s.created_by ? `scheduled:${s.created_by}` : 'scheduled', nowIso()])
     db.run("UPDATE scheduled_texts SET status='sent', sent_comm_id=? WHERE id=?", [ins.lastInsertRowid, s.id])
+    // Same as a text sent by hand from the Inbox: if the AI has touched this lead, it stands down.
+    if (c && byPerson && db.get('SELECT client_id FROM ai_lead_state WHERE client_id=?', [c.id])) {
+      try { const { humanTakeover } = await import('./ai-followup/state.js'); humanTakeover(c.id, 'agent sent a scheduled text') } catch {}
+    }
     return { ok: true, sent: true, comm_id: ins.lastInsertRowid }
   } catch (e) {
     db.run("UPDATE scheduled_texts SET status='failed', error=? WHERE id=?", [String(e.message || e).slice(0, 300), s.id])
