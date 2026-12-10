@@ -56,8 +56,22 @@ export function isUsHoliday(dateLike = new Date()) {
 }
 // If the instant lands on a holiday (Chicago), move it forward a day at a time
 // (keeping the clock time) until it's not a holiday.
-export function bumpPastHolidays(iso) {
+export function bumpPastHolidays(iso) { return bumpPast(iso, isUsHoliday) }
+function bumpPast(iso, isBlocked) {
   let d = new Date(iso), guard = 0
-  while (isUsHoliday(d) && guard++ < 25) d = new Date(d.getTime() + 86400000)
+  while (isBlocked(d) && guard++ < 25) d = new Date(d.getTime() + 86400000)
   return d.toISOString()
 }
+
+// NO EMAIL on these days, every year (John, 2026-12-10: "block all emails on dec 24 and 25
+// and 31 and January 1 and 2"). Kept apart from the holiday list above because that one
+// stops texts too, and John asked for email only.
+const EMAIL_BLACKOUT_MMDD = new Set(['12-24', '12-25', '12-31', '01-01', '01-02'])
+export function isEmailBlackoutDay(dateLike = new Date()) {
+  return EMAIL_BLACKOUT_MMDD.has(chicagoYMD(dateLike).slice(5))
+}
+// Every day automated email stays quiet: the blackout days plus the US holidays.
+export function isNoEmailDay(dateLike = new Date()) {
+  return isUsHoliday(dateLike) || isEmailBlackoutDay(dateLike)
+}
+export function bumpPastNoEmailDays(iso) { return bumpPast(iso, isNoEmailDay) }

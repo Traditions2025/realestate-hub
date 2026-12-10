@@ -6,7 +6,7 @@ import { fubGet, fubConfigured } from '../fub-helper.js'
 import { TRANSACTION_TEMPLATES, PRELISTING_TEMPLATES, fillMergeVars, buildMergeVars, lookupCloser } from '../transaction-email-templates.js'
 import { buildDigest, sendDigest } from '../transaction-digest.js'
 import { autoEmailSuppressedReason, suppressedCampaignReason, isLeadInitiatedEmail } from '../suppressed-campaigns.js'
-import { isUsHoliday } from '../holidays.js'
+import { isUsHoliday, isEmailBlackoutDay } from '../holidays.js'
 import { isMarketingBlocked, isSierraOptOut, markHubUnsubscribed } from '../email-optout.js'
 
 const router = Router()
@@ -751,6 +751,9 @@ export async function sendSequenceEmail(client, cfg = {}, category = null) {
   // did still goes: an appointment confirmation or a home value answer is not a
   // nurture queue. Mirrors the SMS rule in ai-followup/policy.js.
   if (isUsHoliday() && !isLeadInitiatedEmail(category)) return { ok: false, reason: 'US holiday - automated email paused' }
+  // Dec 24, 25, 31 and Jan 1, 2. Stricter than a holiday: home_value_response is a 45-day
+  // sequence rather than the instant answer, so it waits too (its module defers and retries).
+  if (isEmailBlackoutDay() && (category === 'home_value_response' || !isLeadInitiatedEmail(category))) return { ok: false, reason: 'no emails on Dec 24, 25, 31 or Jan 1, 2' }
   // Opted-out contacts are allowed through (tagged), per team policy.
   let subject = cfg.subject, body = cfg.body
   if (cfg.template_id) {
@@ -1250,6 +1253,7 @@ async function runBulkSend(client_ids, subject, body, template, allEmails = fals
 router.post('/bulk', (req, res) => {
   const { client_ids, subject, body, template, all_emails } = req.body
   if (!Array.isArray(client_ids) || client_ids.length === 0) return res.status(400).json({ error: 'client_ids required' })
+  if (isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails are paused on Dec 24, 25, 31 and Jan 1, 2. Nothing was sent.', holiday: true })
   // No recipient cap (Leon, 2026-11-24). The send loop is sequential either way, so a cap
   // only split the operator's work. Nothing here stops a full-list send: the audience the
   // composer passes in is the control.

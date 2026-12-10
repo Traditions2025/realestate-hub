@@ -7,7 +7,7 @@ import { sendViaSendGrid, buildPropertyCardsLive, logSentToInbox, emailHardBlock
 import { suppressedCampaignReason } from '../suppressed-campaigns.js'
 import { enrollInDrip } from './drips.js'
 import { stopSequencesForClient, isStopStatus } from '../lead-sequences.js'
-import { isUsHoliday, bumpPastHolidays } from '../holidays.js'
+import { isUsHoliday, bumpPastHolidays, isNoEmailDay, bumpPastNoEmailDays } from '../holidays.js'
 import { validateGraph, getDef, branchKeysFor, labelFor } from '../../shared/automationRegistry.js'
 
 const router = Router()
@@ -355,6 +355,12 @@ function applyDelay(cfg) {
   return bumpPastHolidays(when.toISOString())  // never resume onto a US federal holiday
 }
 const MESSAGING_ACTIONS = ['send_email', 'send_text', 'send_drip', 'send_property_recommendation']
+// Email actions also wait out the Dec 24 - Jan 2 no-email days; texts only follow holidays.
+const EMAIL_ACTIONS = ['send_email', 'send_property_recommendation']
+export function automationBlockedToday(type, date = new Date()) {
+  if (EMAIL_ACTIONS.includes(type)) return isNoEmailDay(date)
+  return MESSAGING_ACTIONS.includes(type) && isUsHoliday(date)
+}
 
 // ---------------------------------------------------------------------------
 // enrollment
@@ -472,9 +478,10 @@ async function advanceEnrollment(enr) {
     // ---- stop ----
     if (node.type === 'stop' || node.type === 'end_automation') return completeEnrollment(enr, 'completed', 'stopped')
 
-    // ---- no client email/text on US federal holidays: defer the send ----
-    if (MESSAGING_ACTIONS.includes(node.type) && isUsHoliday(new Date())) {
-      db.run('UPDATE automation_enrollments SET status=?, current_node_id=?, next_run_at=? WHERE id=?', ['active', node.id, bumpPastHolidays(nowIso()), enr.id])
+    // ---- no client email/text on US federal holidays (or email on no-email days): defer the send ----
+    if (automationBlockedToday(node.type)) {
+      const resumeAt = EMAIL_ACTIONS.includes(node.type) ? bumpPastNoEmailDays(nowIso()) : bumpPastHolidays(nowIso())
+      db.run('UPDATE automation_enrollments SET status=?, current_node_id=?, next_run_at=? WHERE id=?', ['active', node.id, resumeAt, enr.id])
       return
     }
 

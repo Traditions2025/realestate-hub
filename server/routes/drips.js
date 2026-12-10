@@ -2,7 +2,7 @@ import { Router } from 'express'
 import db from '../database.js'
 import { sendSequenceEmail, previewSequenceEmail, emailHardBlock } from './email.js'
 import { suppressedCampaignReason } from '../suppressed-campaigns.js'
-import { bumpPastHolidays, isUsHoliday } from '../holidays.js'
+import { bumpPastNoEmailDays, isNoEmailDay } from '../holidays.js'
 import { emailCapBlock, emailCapState, weeklyEmailCap, dailyEmailCap } from '../email-cap.js'
 import { isStopStatus } from '../lead-sequences.js'
 import { automationTasksEnabled } from '../automation-tasks.js'
@@ -54,9 +54,9 @@ function nextSendIso(fromMs, step) {
     const mins = endM > lo ? lo + Math.floor(Math.random() * (endM - lo + 1)) : lo
     const guess = new Date(Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Math.floor(mins / 60), mins % 60))
     const off = tzOffsetMs("America/Chicago", guess)
-    return bumpPastHolidays(new Date(guess.getTime() - off).toISOString())
+    return bumpPastNoEmailDays(new Date(guess.getTime() - off).toISOString())
   }
-  return bumpPastHolidays(new Date(fromMs + 86400000).toISOString())
+  return bumpPastNoEmailDays(new Date(fromMs + 86400000).toISOString())
 }
 
 // ---------------------------------------------------------------------------
@@ -238,8 +238,8 @@ async function advanceDrip(enr) {
     return db.run('UPDATE drip_enrollments SET next_run_at=? WHERE id=?', [when, enr.id])
   }
 
-  // no sends on US federal holidays — defer to the next non-holiday day
-  if (isUsHoliday(new Date())) return db.run('UPDATE drip_enrollments SET next_run_at=? WHERE id=?', [bumpPastHolidays(nowIso()), enr.id])
+  // no sends on holidays or the Dec 24 - Jan 2 blackout days — defer to the next open day
+  if (isNoEmailDay(new Date())) return db.run('UPDATE drip_enrollments SET next_run_at=? WHERE id=?', [bumpPastNoEmailDays(nowIso()), enr.id])
 
   // idempotency: one successful send per (enrollment, step)
   const key = `drip${enr.id}_step${idx}`
@@ -695,7 +695,7 @@ router.post('/enrollments/:eid/delay', (req, res) => {
     const days = Math.floor(Number(req.body?.days) || 0)
     if (!(days > 0)) return res.status(400).json({ error: 'days must be positive, or pass until' })
     const baseMs = Math.max(Date.now(), e.next_run_at ? new Date(e.next_run_at).getTime() : Date.now())
-    next = bumpPastHolidays(new Date(baseMs + days * 86400000).toISOString())
+    next = bumpPastNoEmailDays(new Date(baseMs + days * 86400000).toISOString())
   }
   db.run('UPDATE drip_enrollments SET next_run_at=? WHERE id=?', [next, e.id])
   res.json({ success: true, next_run_at: next })
