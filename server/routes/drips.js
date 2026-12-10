@@ -146,6 +146,13 @@ export function enrollInDrip(dripId, clientId, opts = {}) {
 export async function dripTick() {
   const due = db.all("SELECT * FROM drip_enrollments WHERE status='active' AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT 100", [nowIso()])
   for (const enr of due) {
+    // Claim the row before sending. The scheduler starts a tick every minute even when the
+    // last one is still running, so on a slow Hub several ticks hold this same row and each
+    // sent the email (11 people, 2026-12-10). Only the tick that moves next_run_at sends;
+    // the step itself sets the real next date, and a crash mid-send retries in 15 minutes.
+    const claim = db.run("UPDATE drip_enrollments SET next_run_at=? WHERE id=? AND status='active' AND next_run_at=?",
+      [new Date(Date.now() + 15 * 60000).toISOString(), enr.id, enr.next_run_at])
+    if (!claim.changes) continue
     try { await advanceDrip(enr) }
     catch (e) { console.error('[drips] step error:', e.message); db.run('UPDATE drip_enrollments SET last_error=? WHERE id=?', [e.message, enr.id]) }
   }
