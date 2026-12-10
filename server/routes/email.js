@@ -753,7 +753,7 @@ export async function sendSequenceEmail(client, cfg = {}, category = null) {
   if (isUsHoliday() && !isLeadInitiatedEmail(category)) return { ok: false, reason: 'US holiday - automated email paused' }
   // Dec 24, 25, 31 and Jan 1, 2. Stricter than a holiday: home_value_response is a 45-day
   // sequence rather than the instant answer, so it waits too (its module defers and retries).
-  if (isEmailBlackoutDay() && (category === 'home_value_response' || !isLeadInitiatedEmail(category))) return { ok: false, reason: 'no emails on Dec 24, 25, 31 or Jan 1, 2' }
+  if (isEmailBlackoutDay() && (category === 'home_value_response' || !isLeadInitiatedEmail(category))) return { ok: false, reason: 'holiday pause - no emails on Dec 24, 25, 31 or Jan 1, 2' }   // "holiday" is what marks it temporary to isTransientBlock
   // Opted-out contacts are allowed through (tagged), per team policy.
   let subject = cfg.subject, body = cfg.body
   if (cfg.template_id) {
@@ -1201,6 +1201,8 @@ async function runBulkSend(client_ids, subject, body, template, allEmails = fals
   db.run('UPDATE email_campaigns SET category = ? WHERE id = ?', [category, campaignId])
   try {
     for (const id of client_ids) {
+      // A send that started on Dec 23 or 30 stops at midnight rather than running into the pause.
+      if (client_ids.length > 1 && isEmailBlackoutDay()) { _bulkState.skipped++; _bulkState.done++; continue }
       const client = db.get('SELECT * FROM clients WHERE id = ?', [Number(id)])
       // "Send to all of a lead's emails" (John, 2026-12-08): see recipientEmails. A bad main
       // address then only drops that address, not the spouse's.
@@ -1253,7 +1255,8 @@ async function runBulkSend(client_ids, subject, body, template, allEmails = fals
 router.post('/bulk', (req, res) => {
   const { client_ids, subject, body, template, all_emails } = req.body
   if (!Array.isArray(client_ids) || client_ids.length === 0) return res.status(400).json({ error: 'client_ids required' })
-  if (isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails are paused on Dec 24, 25, 31 and Jan 1, 2. Nothing was sent.', holiday: true })
+  // One recipient is a person writing to one lead by hand (recommendations, listing matches).
+  if (client_ids.length > 1 && isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails are paused on Dec 24, 25, 31 and Jan 1, 2. Nothing was sent.', holiday: true })
   // No recipient cap (Leon, 2026-11-24). The send loop is sequential either way, so a cap
   // only split the operator's work. Nothing here stops a full-list send: the audience the
   // composer passes in is the control.

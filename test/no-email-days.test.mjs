@@ -103,13 +103,46 @@ test('Bulk Email refuses on a blocked day and sends nothing', async () => {
   const cid = mkClient(), before = db.get('SELECT COUNT(*) c FROM email_campaigns').c
   at('2026-12-25')
   try {
-    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/email/bulk`, {
+    const post = (client_ids) => fetch(`http://127.0.0.1:${srv.address().port}/api/email/bulk`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ client_ids: [cid], subject: 's', body: 'b' }) })
+      body: JSON.stringify({ client_ids, subject: 's', body: 'b' }) })
+    const r = await post([cid, mkClient()])
     assert.equal(r.status, 400)
     assert.match((await r.json()).error, /paused/i)
     assert.equal(db.get('SELECT COUNT(*) c FROM email_campaigns').c, before, 'no campaign was created')
+    // One person writing to one lead by hand uses the same route and is not refused.
+    assert.equal((await post([cid])).status, 200)
   } finally { mock.timers.reset(); srv.close() }
+})
+
+test('the Inbox refuses one email to several leads on a blocked day', async () => {
+  const { default: inboxRouter } = await import('../server/routes/inbox.js')
+  const app = express(); app.use(express.json()); app.use('/api/inbox', inboxRouter)
+  const srv = http.createServer(app); await new Promise(r => srv.listen(0, r))
+  const ids = [mkClient(), mkClient()]
+  at('2027-01-02')
+  try {
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}/api/inbox/send`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ channel: 'email', client_ids: ids, subject: 's', body: 'b' }) })
+    assert.equal(r.status, 400)
+    assert.match((await r.json()).error, /paused/i)
+  } finally { mock.timers.reset(); srv.close() }
+})
+
+test('the Facebook ad follow-up email is postponed to the next open day at 9 AM, not lost', async () => {
+  const { runDueAiActions } = await import('../server/ai-followup/scheduler.js')
+  db.setSetting('ai_followup_enabled', '1')
+  const cases = [['2026-12-24T15:05:00.000Z', '2026-12-26T15:00:00.000Z'], ['2026-12-31T20:00:00.000Z', '2027-01-03T15:00:00.000Z'], ['2027-01-01T20:00:00.000Z', '2027-01-03T15:00:00.000Z']]
+  for (const [when, expected] of cases) {
+    const id = db.run("INSERT INTO ai_scheduled_actions (client_id, action_type, execute_at, state, payload_json, dedup_key) VALUES (?,?,?,'pending','{}',?)",
+      [mkClient(), 'AI_FB_AD_EMAIL', when, 'blackout_' + when]).lastInsertRowid
+    mock.timers.enable({ apis: ['Date'], now: new Date(when) })
+    try { await runDueAiActions() } finally { mock.timers.reset() }
+    const a = db.get('SELECT * FROM ai_scheduled_actions WHERE id=?', [id])
+    assert.equal(a.state, 'pending', `still queued (${a.error})`)
+    assert.equal(a.execute_at, expected)
+  }
 })
 
 test('an automation holds its email on Dec 24 but still sends its text', async () => {

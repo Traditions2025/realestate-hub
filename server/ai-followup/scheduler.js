@@ -24,7 +24,7 @@ const OWNER_FOR_ACTION = {
 const LONG_TERM_ACTIONS = new Set(['AI_COLD_BUYER', 'AI_NURTURE_TOUCH', 'AI_REENGAGE', 'AI_BUYER_PHASE2'])
 import { ensureState, isExcludedFromAutopilot } from './state.js'
 import { PHASE2_DAYS, PHASE2_LOOP_GAP } from './phase2.js'
-import { isUsHoliday } from '../holidays.js'
+import { isUsHoliday, isNoEmailDay } from '../holidays.js'
 
 const nowIso = () => new Date().toISOString()
 const plusMin = (m) => new Date(Date.now() + m * 60000).toISOString()
@@ -141,7 +141,7 @@ const AD_PRIORITY = new Set(['AI_FB_AD_OPENER', 'AI_FB_AD_EMAIL'])
 // The next 09:00 America/Chicago, today if that is still ahead of us, otherwise tomorrow.
 // Computed against the zone rather than a fixed UTC hour, so it stays 9:00 across the DST
 // change instead of drifting to 10:00 the way businessSlot does.
-function nextNineCentral(from = new Date()) {
+function nextNineCentral(isBlocked = isUsHoliday, from = new Date()) {
   const localMinutes = (d) => {
     const p = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', hour12: false, hour: '2-digit', minute: '2-digit' }).formatToParts(d)
     const g = (t) => Number((p.find(x => x.type === t) || {}).value)
@@ -155,7 +155,7 @@ function nextNineCentral(from = new Date()) {
   d.setUTCMinutes(Math.floor(d.getUTCMinutes() / 15) * 15)
   for (let i = 0; i < 4 * 24 * 9; i++) {
     const m = localMinutes(d)
-    if (m >= 540 && m < 555 && !isUsHoliday(d)) return d.toISOString()   // 09:00-09:14 local
+    if (m >= 540 && m < 555 && !isBlocked(d)) return d.toISOString()   // 09:00-09:14 local
     d.setUTCMinutes(d.getUTCMinutes() + 15)
   }
   return businessSlot(new Date(Date.now() + 86400000), 0)
@@ -165,7 +165,7 @@ const MAX_DEFERRALS = 10
 function defer(a, reason) {
   if ((Number(a.attempt_count) || 0) >= MAX_DEFERRALS) { finish(a.id, 'canceled', `${reason} (deferred ${MAX_DEFERRALS}x, giving up)`); return }
   const when = AD_PRIORITY.has(a.action_type)
-    ? nextNineCentral()
+    ? nextNineCentral(a.action_type === 'AI_FB_AD_EMAIL' ? isNoEmailDay : isUsHoliday)
     : businessSlot(new Date(Date.now() + 86400000), coldSendOffsetMin(a.client_id))
   db.run("UPDATE ai_scheduled_actions SET state='pending', execute_at=?, error=?, updated_at=? WHERE id=?",
     [when, `postponed: ${reason}`, nowIso(), a.id])
