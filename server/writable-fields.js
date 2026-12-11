@@ -30,7 +30,7 @@ const TABLES = {
       'address', 'city', 'state', 'zip', 'budget_min', 'budget_max', 'preapproval_amount',
       'preapproval_lender', 'notes', 'linkedin_url', 'facebook_url',
       // inline editors and pickers on the profile (Clients.jsx, ClientProfile.jsx)
-      'lead_score', 'alt_phones', 'alt_emails', 'alt_phone_labels', 'off_market_date', 'mls_number',
+      'lead_score', 'alt_phones', 'alt_emails', 'alt_phone_labels', 'off_market_date', 'mls_number', 'closed_date',
       // tag scripts (scripts outside src PUT {tags}); a person clearing a STOP after a number
       // change has explicit handling in the PUT handler
       'tags', 'hub_text_opt_out',

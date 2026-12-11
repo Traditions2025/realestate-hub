@@ -1018,6 +1018,7 @@ export async function initDb() {
   try { db.run('ALTER TABLE clients ADD COLUMN sms_undeliverable_at TEXT') } catch {}
   try { db.run('ALTER TABLE clients ADD COLUMN sms_line_type TEXT') } catch {}
   try { db.run('ALTER TABLE clients ADD COLUMN sms_line_checked_at TEXT') } catch {}
+  try { db.run('ALTER TABLE clients ADD COLUMN closed_date TEXT') } catch {}   // the day they closed on their home, 'YYYY-MM-DD' (John, 2026-12-11)
   try { db.run('ALTER TABLE clients ADD COLUMN off_market_date TEXT') } catch {}   // cancelled/expired: when the listing went off market
   // One stored format, 'YYYY-MM-DD': converts the sheet's 'MM/DD/YYYY' dates (John, 2026-12-07).
   // Finds nothing once done, so it is a no-op on every later boot.

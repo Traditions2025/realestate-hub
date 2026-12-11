@@ -1323,7 +1323,7 @@ function doMerge(primaryId, dupIds, keepBoth = true) {
     for (const tbl of reassignClientId) { try { db.run(`UPDATE ${tbl} SET client_id=? WHERE client_id=?`, [primaryId, dupId]) } catch {} }
     try { db.run("UPDATE notes SET related_id=? WHERE related_type='client' AND related_id=?", [primaryId, dupId]) } catch {}
     try { db.run("UPDATE tasks SET related_id=? WHERE related_type='client' AND related_id=?", [primaryId, dupId]) } catch {}
-    const fillable = ['phone', 'email', 'address', 'city', 'state', 'zip', 'source', 'agent_assigned', 'sierra_lead_id', 'lead_score', 'lead_grade', 'fsbo_status']
+    const fillable = ['phone', 'email', 'address', 'city', 'state', 'zip', 'source', 'agent_assigned', 'sierra_lead_id', 'lead_score', 'lead_grade', 'fsbo_status', 'closed_date']
     const sets = [], vals = []
     for (const f of fillable) { const pv = primary[f], dv = dup[f]; if ((pv === null || pv === undefined || pv === '') && dv !== null && dv !== undefined && dv !== '') { sets.push(`${f}=?`); vals.push(dv); primary[f] = dv } }
     if (sets.length) db.run(`UPDATE clients SET ${sets.join(', ')} WHERE id=?`, [...vals, primaryId])
@@ -1819,6 +1819,7 @@ router.put('/:id', async (req, res) => {
   if (typeof fields.city === 'string' && fields.city.trim()) fields.city = tidyPlace(fields.city)
   // One stored format for the off market date, whoever sends it (John, 2026-12-07).
   if (typeof fields.off_market_date === 'string') fields.off_market_date = toOffMarketDay(fields.off_market_date)
+  if (typeof fields.closed_date === 'string') fields.closed_date = toOffMarketDay(fields.closed_date)
   // Every note carries a date, whoever wrote it. The UI stamps what it adds, but it is
   // not the only writer, and a note that arrives undated here would be undated forever -
   // there is no way to recover a date after the fact (John, 2026-10-05).

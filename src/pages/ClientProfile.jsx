@@ -768,6 +768,12 @@ export function assessorUrl(client) {
   return `https://${host}.iowaassessors.com/search/res/`
 }
 
+// '2026-05-14' -> 'May 14, 2026', built from the parts so no time zone can move the day.
+function closedDateText(v) {
+  const m = String(v || '').match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : null
+}
+
 function ClientDetails({ client, onSaved }) {
   const cid = client.id
   const [altAdd, setAltAdd] = useState(null) // 'phones' | 'emails' | null
@@ -775,6 +781,10 @@ function ClientDetails({ client, onSaved }) {
   // Cancelled/Expired leads (or when the fields already hold data, so nothing gets hidden).
   const showMlsFields = !!(client.fsbo_status || client.mls_status || client.off_market_date || client.mls_number
     || /fsbo|expired|cancell?ed/i.test(`${client.tags || ''} ${client.source || ''}`))
+  // The day they closed on their home. For clients who have closed or are about to, plus
+  // anyone who already has a date. Hub-only: Sierra has no field for it.
+  const showClosedDate = !!(client.closed_date || ['closed', 'pending'].includes(String(client.status || '').toLowerCase())
+    || /past client/i.test(client.tags || ''))
   return (
     <Section title="Client Details" id="details" className="cp-details">
       <div className="cp-two">
@@ -806,6 +816,7 @@ function ClientDetails({ client, onSaved }) {
           <div className="cp-sub">CRM</div>
           <p style={{ display: 'flex', alignItems: 'center', gap: 6 }}><strong>Type:</strong> <TypePill client={client} onSaved={onSaved} /></p>
           <p style={{ display: 'flex', alignItems: 'center', gap: 6 }}><strong>Status:</strong> <StatusPill client={client} onSaved={onSaved} /></p>
+          {showClosedDate && <InlineField label="Closed Date" field="closed_date" type="date" value={client.closed_date} display={closedDateText(client.closed_date)} clientId={cid} onSaved={onSaved} syncSierra={false} />}
           <p style={{ display: 'flex', alignItems: 'center', gap: 6 }}><strong>Agent:</strong> <AgentPill client={client} onSaved={onSaved} /></p>
           {/* Realist Score (lead_score) and Intent used to sit as chips under the name.
               Everything else in that row - Type, Status, Agent, Source - was already on

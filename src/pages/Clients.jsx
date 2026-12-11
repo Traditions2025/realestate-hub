@@ -4496,7 +4496,7 @@ function BulkApplyModal({ kind, clientIds, onClose, onDone }) {
 // `link`: show the saved value as a clickable link rather than raw text — for URL fields,
 // where the point of the value is to open it. `syncSierra`: false for fields Sierra does not
 // hold (social URLs), so saving them doesn't fire a push that can only answer "nothing to push".
-export function InlineField({ label, value, field, clientId, onSaved, statusTag = null, type = 'text', addLabel = null, placeholder = '', link = false, linkColor = null, syncSierra = true }) {
+export function InlineField({ label, value, field, clientId, onSaved, statusTag = null, type = 'text', addLabel = null, placeholder = '', link = false, linkColor = null, syncSierra = true, display = null }) {
   const [editing, setEditing] = React.useState(false)
   const [val, setVal] = React.useState(value || '')
   const [saving, setSaving] = React.useState(false)
@@ -4530,7 +4530,7 @@ export function InlineField({ label, value, field, clientId, onSaved, statusTag 
             ? <button className="btn btn-sm" style={{ padding: '2px 10px', fontSize: 14.5, color: 'var(--accent)', borderColor: 'var(--accent-border)' }} onClick={() => setEditing(true)}>{addLabel}</button>
             : (link && value)
               ? <a href={value} target="_blank" rel="noopener noreferrer" style={{ color: linkColor || 'var(--accent)', fontWeight: 600, wordBreak: 'break-all' }}>{linkText(value)}</a>
-              : <span>{value || '—'}</span>}{statusTag}
+              : <span>{display || value || '—'}</span>}{statusTag}
           <button title={`Edit ${label.toLowerCase()}`} onClick={() => setEditing(true)}
             style={{ border: 'none', background: 'none', cursor: 'pointer', color: 'var(--text-muted)', fontSize: 15.5, padding: '0 4px' }}>✎</button>
         </>
