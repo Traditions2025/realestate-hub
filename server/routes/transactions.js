@@ -297,16 +297,20 @@ export function syncTransactionDeadlineTasks(txId) {
     for (const spec of DEADLINE_TASK_SPECS) {
       const date = tx[spec.dateField]
       const existing = db.get(
-        "SELECT id, status FROM tasks WHERE related_type = 'transaction_deadline' AND related_id = ? AND category = ?",
+        "SELECT id, status, due_date FROM tasks WHERE related_type = 'transaction_deadline' AND related_id = ? AND category = ?",
         [txId, spec.label])
       const isDone = spec.statusField && spec.terminal.includes(tx[spec.statusField])
       if (!isActiveDeal || !date) continue  // only track live deals with a date set
       const title = spec.title ? spec.title(tx.property_address) : `${spec.label} — ${tx.property_address}`
       if (existing) {
-        const status = isDone ? 'done' : (existing.status === 'done' ? 'todo' : existing.status)
+        // A task someone marked done stays done until its deadline's date changes (a new
+        // date is a new deadline). Closing and the walkthrough sign-off have no status
+        // field, so before this they were reopened every hour and could never stay done.
+        const keepDone = existing.status === 'done' && existing.due_date === date
+        const status = (isDone || keepDone) ? 'done' : (existing.status === 'done' ? 'todo' : existing.status)
         db.run("UPDATE tasks SET title = ?, due_date = ?, status = ?, updated_at = datetime('now') WHERE id = ?",
           [title, date, status, existing.id])
-        db.run(isDone
+        db.run(status === 'done'
           ? "UPDATE tasks SET completed_at = COALESCE(completed_at, datetime('now')) WHERE id = ?"
           : "UPDATE tasks SET completed_at = NULL WHERE id = ?", [existing.id])
       } else if (!isDone && !db.get(
@@ -324,6 +328,19 @@ export function syncTransactionDeadlineTasks(txId) {
     }
   } catch (e) {
     console.error('[transactions] syncTransactionDeadlineTasks failed:', e.message)
+  }
+}
+
+// Called when someone deletes a deadline task, so the sync above does not write it back.
+// Records the task's date AND the transaction's current date for that deadline, in case the
+// task's due date was edited in Tasks before the delete.
+export function dismissDeadlineTask(task) {
+  if (!task || task.related_type !== 'transaction_deadline' || !task.related_id || !task.category) return
+  const spec = DEADLINE_TASK_SPECS.find(s => s.label === task.category)
+  const tx = spec ? db.get('SELECT * FROM transactions WHERE id = ?', [task.related_id]) : null
+  for (const d of new Set([task.due_date, tx && tx[spec.dateField]].filter(Boolean))) {
+    db.run('INSERT OR IGNORE INTO dismissed_deadline_tasks (transaction_id, category, due_date) VALUES (?,?,?)',
+      [task.related_id, task.category, d])
   }
 }
 

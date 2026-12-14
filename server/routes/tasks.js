@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import db from '../database.js'
 import { sendViaSendGrid } from './email.js'
+import { dismissDeadlineTask } from './transactions.js'
 
 const router = Router()
 const n = (v) => v === undefined ? null : v
@@ -257,11 +258,7 @@ router.put('/:id', (req, res) => {
 router.delete('/:id', (req, res) => {
   // A deleted deadline task must stay deleted: remember it so the hourly deadline sync
   // (transactions.js) does not write it straight back.
-  const t = db.get('SELECT related_type, related_id, category, due_date FROM tasks WHERE id = ?', [Number(req.params.id)])
-  if (t && t.related_type === 'transaction_deadline' && t.related_id && t.category && t.due_date) {
-    db.run('INSERT OR IGNORE INTO dismissed_deadline_tasks (transaction_id, category, due_date) VALUES (?,?,?)',
-      [t.related_id, t.category, t.due_date])
-  }
+  dismissDeadlineTask(db.get('SELECT related_type, related_id, category, due_date FROM tasks WHERE id = ?', [Number(req.params.id)]))
   db.run('DELETE FROM tasks WHERE id = ?', [Number(req.params.id)])
   logActivity('deleted', 'task', Number(req.params.id), 'Deleted task')
   res.json({ success: true })

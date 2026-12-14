@@ -89,3 +89,41 @@ test('deleting an ordinary task records no dismissal', async () => {
   assert.equal(db.get('SELECT COUNT(*) n FROM dismissed_deadline_tasks').n, before)
   assert.ok(!db.get('SELECT id FROM tasks WHERE id = ?', [id]))
 })
+
+// Reviewer finding: a deadline task MARKED DONE was reopened by the same hourly sync, so
+// Closing and the walkthrough sign-off (no status field to make them "terminal") could never
+// stay done. Likely why John fell back to deleting them.
+const put = async (id, body) => {
+  const r = await fetch(`${base}/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  assert.equal(r.status, 200)
+}
+
+test('a deadline task marked done STAYS done through the sync', async () => {
+  db.run('UPDATE transactions SET closing_date = ? WHERE id = ?', [ymd(1), txId])
+  syncTransactionDeadlineTasks(txId)
+  const t = taskFor('Closing')
+  assert.ok(t, 'closing task made')
+  await put(t.id, { status: 'done' })
+  syncTransactionDeadlineTasks(txId)
+  syncTransactionDeadlineTasks(txId)
+  const after = taskFor('Closing')
+  assert.equal(after.status, 'done', 'the sync reopened a task John marked done')
+  assert.ok(after.completed_at, 'completion time kept')
+})
+
+test('a done task reopens when its deadline date moves', () => {
+  db.run('UPDATE transactions SET closing_date = ? WHERE id = ?', [ymd(2), txId])
+  syncTransactionDeadlineTasks(txId)
+  const t = taskFor('Closing')
+  assert.equal(t.status, 'todo')
+  assert.equal(t.due_date, ymd(2))
+  assert.ok(!t.completed_at)
+})
+
+test('a task whose date was edited in Tasks, then deleted, still stays gone', async () => {
+  const t = taskFor('Closing')
+  await put(t.id, { due_date: ymd(5) })      // edited by hand before the hourly sync rewrites it
+  await del(t.id)
+  syncTransactionDeadlineTasks(txId)
+  assert.ok(!taskFor('Closing'), 'came back because the edited date was recorded instead of the deal date')
+})
