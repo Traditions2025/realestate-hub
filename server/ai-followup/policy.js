@@ -115,16 +115,22 @@ export function canSendSms(client, context = {}) {
 //   dedupMinutes: suppress if any outgoing text was sent within this window (0 = off)
 //   respectQuietHours: block during configured quiet hours (agent-initiated bulk may pass false)
 const AI_ACTIVE_STATES = ['AI_CONVERSATION_ACTIVE', 'AI_ENGAGED', 'AI_WAITING_FOR_REPLY', 'AI_HIGH_INTENT']
-export function canAutomatedSend(client, { source = 'automation', dedupMinutes = null, respectQuietHours = true } = {}) {
+//   takeoverBefore: ISO time. A HUMAN_TAKEOVER / HUMAN_HANDOFF_REQUIRED set BEFORE it belongs
+//     to an earlier conversation and does not block (Off Market passes its enrolment time:
+//     the takeover came from the FSBO Active texts, never from the Off Market ones; John,
+//     2026-12-14). A takeover with no readable time still blocks.
+const toMs = s => { if (!s) return NaN; const t = String(s).trim().replace(' ', 'T'); return Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(t) ? t : t + 'Z') }
+export function canAutomatedSend(client, { source = 'automation', dedupMinutes = null, respectQuietHours = true, takeoverBefore = null } = {}) {
   if (dedupMinutes === null || dedupMinutes === undefined) dedupMinutes = rule('text_dedupe_minutes')
   if (!client) return deny('no client')
   const cid = client.id
   // 1) Hard compliance (STOP / do_not_text / opted-out / DNC status).
   const base = canSendSms(client, { channel: 'automation' })
   if (!base.ok) return base
-  const st = db.get('SELECT ai_state, ai_managed FROM ai_lead_state WHERE client_id=?', [cid])
+  const st = db.get('SELECT ai_state, ai_managed, ai_state_changed_at FROM ai_lead_state WHERE client_id=?', [cid])
   // 2) A human owns the conversation → automated systems back off.
-  if (st && ['HUMAN_TAKEOVER', 'HUMAN_HANDOFF_REQUIRED'].includes(st.ai_state)) return deny('a human is handling this lead')
+  if (st && ['HUMAN_TAKEOVER', 'HUMAN_HANDOFF_REQUIRED'].includes(st.ai_state)
+    && !(toMs(st.ai_state_changed_at) < toMs(takeoverBefore))) return deny('a human is handling this lead')
   // 3) The AI is actively conversing → do not talk over it (unless WE are the AI).
   if (source !== 'ai') {
     if (db.get("SELECT id FROM ai_scheduled_actions WHERE client_id=? AND state='pending' LIMIT 1", [cid])) return deny('AI has a pending action for this lead')
