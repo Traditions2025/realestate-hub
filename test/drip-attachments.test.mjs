@@ -108,4 +108,35 @@ test('the Inbox preview of a designed email skips its <style> block', async () =
   assert.equal(comm.preview, 'Real first line')
 })
 
+// ── Unsubscribe on every email (Matt, 2026-12-14) ─────────────────────────────────────
+// Except password resets and team-only mail: SendGrid's unsubscribe is account-wide, so a
+// click on an internal alert would cut that team member off from every later Hub email.
+test('unsubscribe: a 1:1 email to a lead carries the link and Matt\'s wording', async () => {
+  const { sendViaSendGrid } = await import('../server/routes/email.js')
+  sent.length = 0
+  await sendViaSendGrid('lead.one@example.com', 'Lead', 'Hi', '<p>Hello</p>', null, [], [], [], 'inbox_compose')
+  await sendViaSendGrid('lead.two@example.com', 'Lead', 'Hi', '<p>Hello</p>', null, [], [], [], null)
+  for (const p of sent) {
+    const st = p.tracking_settings.subscription_tracking
+    assert.equal(st?.enable, true)
+    assert.match(st.html, /I&#39;m a real person and I&#39;ll respond to this email; but if you don&#39;t want to hear from us, <% click here to Unsubscribe %>\./)
+    assert.match(st.html, /Matt Smith Team - 5235 Buffalo Rdg Dr NE #116, Cedar Rapids, IA 52411/)
+    assert.match(st.text, /<% %>/)
+  }
+})
+
+test('unsubscribe: never on a password reset or on mail only to the team', async () => {
+  const { sendViaSendGrid } = await import('../server/routes/email.js')
+  db.run('INSERT INTO users (name, email, role) VALUES (?,?,?)', ['Test Account', 'agent.login@example.com', 'agent'])
+  sent.length = 0
+  await sendViaSendGrid('lead.three@example.com', 'X', 'Reset', '<p>r</p>', null, [], [], [], 'password_reset')
+  await sendViaSendGrid('johnwithmattsmithteam@gmail.com,mattsmithremax@gmail.com', 'Team', 'Alert', '<p>a</p>', null, [], [], [], 'fb_lead_alert')
+  await sendViaSendGrid('Agent.Login@example.com', 'Agent', 'Task', '<p>t</p>', null, [], [], [], null)
+  for (const p of sent) assert.equal(p.tracking_settings.subscription_tracking, undefined)
+  // ...but a lead on the To line with the team gets it
+  sent.length = 0
+  await sendViaSendGrid('mattsmithremax@gmail.com,lead.four@example.com', 'X', 'Hi', '<p>h</p>', null, [], [], [], null)
+  assert.equal(sent[0].tracking_settings.subscription_tracking?.enable, true)
+})
+
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })
