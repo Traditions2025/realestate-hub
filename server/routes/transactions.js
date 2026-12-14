@@ -309,7 +309,9 @@ export function syncTransactionDeadlineTasks(txId) {
         db.run(isDone
           ? "UPDATE tasks SET completed_at = COALESCE(completed_at, datetime('now')) WHERE id = ?"
           : "UPDATE tasks SET completed_at = NULL WHERE id = ?", [existing.id])
-      } else if (!isDone) {
+      } else if (!isDone && !db.get(
+        'SELECT 1 FROM dismissed_deadline_tasks WHERE transaction_id = ? AND category = ? AND due_date = ?',
+        [txId, spec.label, date])) {   // someone deleted this exact deadline's task: leave it gone
         // Only surface the task once the deadline is within its window (3 days
         // for most; 0 = day-of for the walkthrough sign-off). Keeps Tasks clean.
         const du = daysUntilDate(date)

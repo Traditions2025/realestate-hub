@@ -520,6 +520,18 @@ export async function initDb() {
     )
   `)
 
+  // A deadline task someone deleted, so the hourly deadline sync does not write it back.
+  // Keyed on the date: if the deadline moves, it is a new deadline and shows again.
+  db.run(`
+    CREATE TABLE IF NOT EXISTS dismissed_deadline_tasks (
+      transaction_id INTEGER NOT NULL,
+      category TEXT NOT NULL,
+      due_date TEXT NOT NULL,
+      dismissed_at TEXT DEFAULT (datetime('now')),
+      PRIMARY KEY (transaction_id, category, due_date)
+    )
+  `)
+
   // =============================================
   // PROJECTS
   // =============================================
