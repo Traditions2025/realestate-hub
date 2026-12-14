@@ -48,6 +48,12 @@ for (const f of files) {
   body = body.replace(/<table[^>]*style="margin-top:14px;"><tr><td[^>]*><a href="\{\{guide_url_\d\d\}\}"[\s\S]*?<\/table>/, ATTACHED)
   if (body === before) throw new Error(`${f}: guide button not found`)
   body = body.replace(/<table[^>]*style="margin:6px 0 22px 0;">(?:(?!<table)[\s\S])*?\{\{video_url_\d\d\}\}[\s\S]*?<\/table>/, '')
+  // Header: the team logo replaces the "MS" circle (Matt, 2026-12-14). Gmail drops the circle's
+  // rounded navy background, which left a bare gold "MS".
+  const head = body
+  body = body.replace(/<td width="44" height="44"[^>]*>MS<\/td>/,
+    '<td width="96" valign="middle" style="width:96px;"><img src="img/logo_team_onlight.png" width="96" alt="Matt Smith Team" style="display:block;width:96px;height:auto;border:0;"></td>')
+  if (body === head) throw new Error(`${f}: header MS circle not found`)
   body = body.replace(/src="img\//g, `src="${IMG}`)
   body = `${style}\n${body.trim()}`
 

@@ -7,9 +7,10 @@
 // Only PDFs, only from inside that folder: a step's JSON is editable from the Campaigns UI, and a
 // path like "../../realestate-hub.db" must never turn into an email attachment.
 //
-// A listed file that is missing THROWS. The drip engine then retries and finally marks the
-// enrollment failed, which is the point: a "here is the guide" email without the guide is worse
-// than a late one. Content is returned for SendGrid only; callers record filenames, never bytes
+// A listed file that is missing THROWS, so the step does not send: a "here is the guide" email
+// without the guide is worse than a late one. NOTE: dripTick retries a thrown step every 15
+// minutes and (as of 2026-12-14) never gives up, so a missing file shows only as the
+// enrollment's last_error. Check every listed file is deployed before enrolling anyone. Content is returned for SendGrid only; callers record filenames, never bytes
 // (base64 in communications.body is what grew the database to 660MB in November 2026).
 import fs from 'fs'
 import path from 'path'
@@ -21,7 +22,9 @@ const DEFAULT_DIR = path.join(HERE, 'assets', 'drip-attachments')
 const attachmentsDir = () => path.resolve(process.env.DRIP_ATTACHMENTS_DIR || DEFAULT_DIR)
 
 export function loadDripAttachments(list) {
-  const names = Array.isArray(list) ? list.filter(Boolean) : []
+  // A hand-edited step may hold one name as a plain string: treat it as a list of one, never
+  // as "no attachments" (that would send the email without its guide).
+  const names = (Array.isArray(list) ? list : (list ? [list] : [])).filter(Boolean)
   if (!names.length) return []
   const root = attachmentsDir()
   const out = []

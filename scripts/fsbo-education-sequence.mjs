@@ -37,8 +37,18 @@ const login = await fetch(BASE + '/api/auth/login', { method: 'POST', headers: {
   body: JSON.stringify({ email: 'automation@mattsmithteam.com', password: pw }) }).then(r => r.json())
 if (!login.token) { console.error('login failed'); process.exit(1) }
 const H = { 'x-auth-token': login.token, 'content-type': 'application/json' }
+// Every write is checked: a failed POST would otherwise leave a step with no template.
+async function api(method, url, body) {
+  const r = await fetch(BASE + url, { method, headers: H, ...(body ? { body: JSON.stringify(body) } : {}) })
+  const j = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(method + ' ' + url + ' -> ' + r.status + ' ' + (j.error || ''))
+  return j
+}
+// The template images are served by THIS deploy. Seeding before it is live means broken images.
+const probe = await fetch(BASE + '/email/fsbo-education/logo_team_onlight.png', { method: 'HEAD' })
+if (!probe.ok || !/image/.test(probe.headers.get('content-type') || '')) { console.error('email images not served at ' + BASE + ' yet: deploy first'); process.exit(1) }
 
-const existing = await fetch(BASE + '/api/templates', { headers: H }).then(r => r.json())
+const existing = await api('GET', '/api/templates')
 const byName = new Map((Array.isArray(existing) ? existing : (existing.templates || [])).map(t => [t.name, t]))
 
 const stepIds = []
@@ -48,8 +58,9 @@ for (const e of EMAILS) {
   const hit = byName.get(e.name)
   let id
   if (DRY) id = hit ? hit.id : '(new)'
-  else if (hit) { await fetch(`${BASE}/api/templates/${hit.id}`, { method: 'PUT', headers: H, body: JSON.stringify(payload) }); id = hit.id }
-  else id = (await fetch(BASE + '/api/templates', { method: 'POST', headers: H, body: JSON.stringify(payload) }).then(r => r.json())).id
+  else if (hit) { await api('PUT', `/api/templates/${hit.id}`, payload); id = hit.id }
+  else id = (await api('POST', '/api/templates', payload)).id
+  if (!DRY && !(Number(id) > 0)) throw new Error('no template id for ' + e.name)
   stepIds.push({ e, id })
   console.log(`  ${String(e.n).padStart(2)}  tmpl ${String(id).padStart(5)}  ${e.subject}`)
 }
@@ -59,7 +70,7 @@ const steps = stepIds.map(({ e, id }, i) => ({
   id: `fsboedu${String(e.n).padStart(2, '0')}`, template_id: Number(id), attachments: [e.attachment],
   delay_days: i === 0 ? 0 : 7, send_time: '09:00', send_time_end: '17:00', include_properties: false,
 }))
-const drips = await fetch(BASE + '/api/drips', { headers: H }).then(r => r.json())
+const drips = await api('GET', '/api/drips')
 const hitDrip = (Array.isArray(drips) ? drips : []).find(d => d.name === CAMPAIGN)
 const dripPayload = {
   name: CAMPAIGN,
@@ -67,6 +78,6 @@ const dripPayload = {
   steps, pause_on_reply: 0,
 }
 let dripId
-if (hitDrip) { await fetch(`${BASE}/api/drips/${hitDrip.id}`, { method: 'PUT', headers: H, body: JSON.stringify(dripPayload) }); dripId = hitDrip.id }
-else dripId = (await fetch(BASE + '/api/drips', { method: 'POST', headers: H, body: JSON.stringify(dripPayload) }).then(r => r.json())).id
+if (hitDrip) { await api('PUT', `/api/drips/${hitDrip.id}`, dripPayload); dripId = hitDrip.id }
+else dripId = (await api('POST', '/api/drips', dripPayload)).id
 console.log(`\ncampaign "${CAMPAIGN}" -> drip ${dripId}, ${steps.length} steps, 7-day cadence, PDFs attached. Enrolled: nobody.`)

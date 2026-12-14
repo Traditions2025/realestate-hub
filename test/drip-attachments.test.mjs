@@ -93,4 +93,19 @@ test('a step without attachments is unchanged', async () => {
   assert.equal((sent[0].attachments || []).filter(a => a.disposition === 'attachment').length, 0)
 })
 
+test('a step holding ONE name as a plain string still attaches it (never silently dropped)', async () => {
+  const lead = newLead('pdf.string@example.com')
+  sent.length = 0
+  const r = await sendSequenceEmail(lead, { subject: 'Guide', body: '<p>Hi</p>', attachments: 'demo/01 - Demo Guide.pdf' }, 'drip_77')
+  assert.equal(r.ok, true)
+  assert.equal(sent[0].attachments.filter(a => a.filename === '01 - Demo Guide.pdf').length, 1)
+})
+
+test('the Inbox preview of a designed email skips its <style> block', async () => {
+  const lead = newLead('pdf.style@example.com')
+  await sendSequenceEmail(lead, { subject: 'Styled', body: '<style>@media only screen{.pad{padding:0!important}}</style><p>Real first line</p>' }, 'drip_77')
+  const comm = db.get("SELECT preview FROM communications WHERE client_id = ? AND channel = 'email' ORDER BY id DESC", [lead.id])
+  assert.equal(comm.preview, 'Real first line')
+})
+
 test.after(() => { try { rmSync(DIR, { recursive: true, force: true }) } catch {} })

@@ -721,7 +721,7 @@ export function logSentToInbox(client, subject, body, externalId, attachments = 
   try {
     if (!client || !client.id || !client.email) return
     const name = `${client.first_name || ''} ${client.last_name || ''}`.trim()
-    const preview = String(body || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
+    const preview = String(body || '').replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
     // FILENAMES ONLY in media_url. The base64 went to SendGrid; storing it here is what
     // grew this table to 368MB.
     const att = Array.isArray(attachments) ? attachments : []

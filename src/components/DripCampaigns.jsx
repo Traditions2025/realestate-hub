@@ -155,7 +155,7 @@ function DripEditor({ drip, templates, setTemplates, onClose, onSaved }) {
               )}
               {s.attachments?.length > 0 && (
                 <div style={{ marginTop: 8, fontSize: 14.5, color: 'var(--text-muted)' }}>
-                  📎 Attached to this email: {s.attachments.map(a => String(a).split('/').pop()).join(', ')}
+                  📎 Attached to this email: {[].concat(s.attachments).map(a => String(a?.file ?? a).split('/').pop()).join(', ')}
                 </div>
               )}
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, fontSize: 15.5 }}>
