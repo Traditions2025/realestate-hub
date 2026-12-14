@@ -416,7 +416,7 @@ export async function evaluateEligibility(client, { atEnroll = false, manual = f
   if (atEnroll) return { ok: true, overrode: overrodeHistory }
 
   // ---- send-time only ----
-  const en = db.get('SELECT attempt_count, enrolled_at FROM fsbo_om_campaign WHERE client_id=?', [client.id])
+  const en = db.get('SELECT attempt_count, enrolled_at, history_override FROM fsbo_om_campaign WHERE client_id=?', [client.id])
   if ((en?.attempt_count || 0) >= MAX_ATTEMPTS) {
     return { ok: false, terminal: true, code: 'EXHAUSTED', detail: `${MAX_ATTEMPTS} unanswered texts` }
   }
@@ -435,9 +435,13 @@ export async function evaluateEligibility(client, { atEnroll = false, manual = f
 
   // The shared compliance gate: STOP, opt-out, quiet hours, holiday, dedup, collisions.
   const { canAutomatedSend } = await import('./ai-followup/policy.js')
-  // A takeover from before enrolment came from the FSBO Active texts, not this campaign, so
-  // it must not defer every send for ever (10 leads, 0 texts in 4 weeks; John, 2026-12-14).
-  const gate = canAutomatedSend(client, { source: 'drip', dedupMinutes: 20 * 60, takeoverBefore: en?.enrolled_at || null })
+  // A takeover older than a person's override came from the conversation that person read and
+  // forgave (the FSBO Active texts), not from this campaign, so it must not defer every send
+  // for ever (8 leads, 0 texts in 4 weeks; John, 2026-12-14). Only an override row qualifies:
+  // enrolled_at and history_override are written together, and a re-enrol without an override
+  // clears history_override, so a re-enrol can never forgive a takeover on its own.
+  const takeoverBefore = en?.history_override ? (en.enrolled_at || null) : null
+  const gate = canAutomatedSend(client, { source: 'drip', dedupMinutes: 20 * 60, takeoverBefore })
   if (!gate.ok) {
     const terminal = /STOP|opted out|do_not_text|blocked|status/i.test(gate.reason)
     return { ok: false, terminal, code: terminal ? 'DNC' : 'COLLISION', detail: gate.reason }
