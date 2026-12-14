@@ -46,7 +46,7 @@ async function api(method, url, body) {
 }
 // The template images are served by THIS deploy. Seeding before it is live means broken images.
 const probe = DRY ? null : await fetch(BASE + '/email/fsbo-education/logo_team_onlight.png', { method: 'HEAD' })
-if (probe && !probe.ok || !/image/.test(probe.headers.get('content-type') || '')) { console.error('email images not served at ' + BASE + ' yet: deploy first'); process.exit(1) }
+if (probe && (!probe.ok || !/image/.test(probe.headers.get('content-type') || ''))) { console.error('email images not served at ' + BASE + ' yet: deploy first'); process.exit(1) }
 
 const existing = await api('GET', '/api/templates')
 const byName = new Map((Array.isArray(existing) ? existing : (existing.templates || [])).map(t => [t.name, t]))
