@@ -122,10 +122,10 @@ test('unsubscribe: a drip email carries the link in Matt\'s wording', async () =
   assert.match(st.text, /click here to Unsubscribe: <% %>/)
 })
 
-test('unsubscribe: still not on 1:1 Inbox mail or password resets in this release', async () => {
+// Every-email (1:1 included) and the team's separate copies: test/unsubscribe-every-email.test.mjs.
+test('unsubscribe: never on a password reset', async () => {
   const { sendViaSendGrid } = await import('../server/routes/email.js')
   sent.length = 0
-  await sendViaSendGrid('lead.two@example.com', 'Lead', 'Hi', '<p>Hello</p>', null, [], [], ['matt@mattsmithteam.com'], 'inbox_compose')
   await sendViaSendGrid('lead.three@example.com', 'X', 'Reset', '<p>r</p>', null, [], [], [], 'password_reset')
   for (const p of sent) assert.equal(p.tracking_settings.subscription_tracking, undefined)
 })

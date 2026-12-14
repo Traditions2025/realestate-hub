@@ -1518,7 +1518,17 @@ router.post('/send', async (req, res) => {
     const name = `${c.first_name || ''} ${c.last_name || ''}`.trim()
     try {
       const { withPersonalBcc } = await import('./email.js')
-      await sendViaSendGrid(c.email, name, subject, body, null, [], att.ok, withPersonalBcc([], c.email), 'inbox_compose')
+      const sg = await sendViaSendGrid(c.email, name, subject, body, null, [], att.ok, withPersonalBcc([], c.email), 'inbox_compose')
+      // The email_log row is what SendGrid's events are matched to (by message id). Without
+      // it this send's opens, clicks and - now that it carries one - its unsubscribe were
+      // dropped on arrival, and the lead stayed marked emailable after opting out.
+      try {
+        db.run(`INSERT INTO email_log (client_id, to_email, subject, body, status, provider, provider_message_id, sent_by, attachments, has_attachment)
+                VALUES (?,?,?,?,?,?,?,?,?,?)`,
+          [c.id, c.email, subject, body, 'sent', 'sendgrid', sg?.messageId || null, 'team',
+            att.ok.length ? JSON.stringify(att.ok.map(a => ({ filename: a.filename, type: a.type }))) : null,
+            att.ok.length ? 1 : 0])
+      } catch (le) { console.error('[inbox] email_log row not written:', le.message) }
       let preview = String(body).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
       if (att.ok.length) preview = `${preview} [${att.ok.map(a => a.filename).join(', ')}]`.slice(0, 200)
       db.run(`INSERT INTO communications (channel, direction, client_id, contact_name, from_addr, to_addr, subject, preview, body, external_id, thread_key, status, has_attachment, media_url, occurred_at)

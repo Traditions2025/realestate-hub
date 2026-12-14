@@ -984,7 +984,9 @@ ${opts.message ? `<p>${String(opts.message).replace(/</g,'&lt;')}</p>` : ''}
       filename: 'closing.ics',
       content: Buffer.from(ics, 'utf-8').toString('base64'),
       type: 'text/calendar; method=REQUEST',
-    }]
+    }],
+    [],
+    'transaction'   // deal coordination: no unsubscribe link (see needsUnsubscribe in email.js)
   )
 
   return { recipients, eventDate, time: tx.closing_time, location }
@@ -1074,7 +1076,8 @@ ${opts.message ? `<p>${String(opts.message).replace(/</g,'&lt;')}</p>` : ''}
 
   await sendViaSendGrid(
     recipients, '', subject, htmlBody, undefined, [],
-    [{ filename: 'walkthrough.ics', content: Buffer.from(ics, 'utf-8').toString('base64'), type: 'text/calendar; method=REQUEST' }]
+    [{ filename: 'walkthrough.ics', content: Buffer.from(ics, 'utf-8').toString('base64'), type: 'text/calendar; method=REQUEST' }],
+    [], 'transaction'   // deal coordination: no unsubscribe link (see needsUnsubscribe in email.js)
   )
 
   return { recipients, eventDate, time: tx.final_walkthrough_time, location }

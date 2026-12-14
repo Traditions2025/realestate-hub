@@ -477,6 +477,54 @@ export function isBulkCategory(category) {
   return BULK_CATEGORY.test(c) || BULK_CATEGORY_NAMES.has(c.toLowerCase())
 }
 
+// ── Which sends carry the unsubscribe link: ALL of them, with two exceptions ───────────
+// Matt, 2026-12-14: "the unsubscribe should always be on all emails regardless if it's sent
+// as bulk, drip or single email". This replaced the marketing-only rule above as the gate.
+//
+// The two exceptions exist because SendGrid's unsubscribe is ACCOUNT-WIDE (Global
+// Unsubscribes): whoever clicks it stops receiving EVERY later Hub email, of any kind.
+//   1. A password reset: an opt-out there could lock a team member out of the Hub.
+//   2. Mail addressed only to the team (lead alerts, task reminders, digests, backups):
+//      one click would silently cut that person off from all of their alerts.
+//   3. Deal coordination: transaction and pre-listing emails to lenders, title companies,
+//      closers and the clients in the deal. One click there and SendGrid silently drops
+//      every later email about the closing, and nobody finds out until something is missed.
+//      These also keep the team on the visible CC, so a reply-all still reaches them.
+// Everyone else gets it: leads, clients, lenders, title companies, other agents.
+// Team members copied on a lead's email get their own copy without it (see sendViaSendGrid).
+const NO_UNSUBSCRIBE_CATEGORIES = new Set(['password_reset', 'transaction', 'prelisting'])
+const TEAM_ADDRESSES = ['johnwithmattsmithteam@gmail.com', 'mattsmithremax@gmail.com', 'matt@mattsmithteam.com']
+function teamAddressSet() {
+  const s = new Set(TEAM_ADDRESSES)
+  const addAll = (v) => { for (const e of String(v || '').split(/[,;\s]+/)) if (e.includes('@')) s.add(e.trim().toLowerCase()) }
+  try { for (const u of db.all('SELECT email FROM users')) addAll(u.email) } catch {}
+  // Every address the Hub is configured to send the team's own mail to, so a changed
+  // setting cannot turn an internal alert into "lead" mail with an unsubscribe on it.
+  try { addAll(db.getSetting('personal_email_bcc', '')); addAll(db.getSetting('inbox_notify_email', '')) } catch {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k === 'BACKUP_RECIPIENTS' || k === 'TEAM_CLOSING_INVITE_RECIPIENTS' || k.startsWith('TASK_REMINDER_')) addAll(v)
+  }
+  return s
+}
+export function needsUnsubscribe(category, toEmails) {
+  if (NO_UNSUBSCRIBE_CATEGORIES.has(String(category || '').toLowerCase())) return false
+  const to = (toEmails || []).map(e => String(e).trim().toLowerCase()).filter(Boolean)
+  if (!to.length) return false
+  const team = teamAddressSet()
+  return to.some(e => !team.has(e))
+}
+
+// The line on top of a team member's own copy, so it is clear who the email actually went to.
+const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+function teamCopyBanner(to, cc) {
+  const who = to.join(', ') + (cc.length ? ` (cc ${cc.join(', ')})` : '')
+  return {
+    html: '<div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.5;color:#5f6368;background:#f1f3f4;padding:8px 12px;margin:0 0 16px;border-radius:4px;">'
+      + `Team copy. This email was sent to ${escHtml(who)}. Opens and clicks on this copy are not tracked.</div>`,
+    text: `Team copy. This email was sent to ${who}. Opens and clicks on this copy are not tracked.\n\n`,
+  }
+}
+
 // ── Logo: delivered WITH the email, not fetched when it opens ─────────────────────
 // A hosted <img> is only requested when the reader opens the message, so the logo pops
 // in a second or two late (John, 2026-09-28). An inline (cid:) image rides along in the
@@ -969,12 +1017,27 @@ export async function sendViaSendGrid(to, toName, subject, body, replyTo, ccList
   if (!SENDGRID_API_KEY) {
     throw new Error('SENDGRID_API_KEY not set on server. Add it as an environment variable on Render.')
   }
-  const toEmails = parseEmails(to).filter(e => !isBlockedEmail(e))
-  if (!toEmails.length) throw new Error('No valid recipient email (placeholder/blocked domain)')
+  const allTo = parseEmails(to).filter(e => !isBlockedEmail(e))
+  if (!allTo.length) throw new Error('No valid recipient email (placeholder/blocked domain)')
+  // Footer on (needsUnsubscribe) = team members come OFF this message and get their own
+  // untracked copy. One message shares one unsubscribe link and open pixel, so a team click
+  // on a BCC copy unsubscribed the LEAD and team opens counted as the lead's.
+  const unsub = needsUnsubscribe(category, allTo)
+  const team = unsub ? teamAddressSet() : null
+  const teamCopy = []
+  const offTeam = (list) => (list || []).filter(e => {
+    if (!e || !team || !team.has(String(e).trim().toLowerCase())) return true
+    if (!isBlockedEmail(e)) teamCopy.push(String(e).trim())
+    return false
+  })
+  const toEmails = offTeam(allTo)          // never empty: needsUnsubscribe needs a non-team To
+  ccList = offTeam(ccList)
+  bccList = offTeam(bccList)
   const personalization = {
     to: toEmails.map((email, i) => ({
       email,
-      name: i === 0 ? (toName || undefined) : undefined,
+      // the name belongs to the first address the caller gave; keep it only if that one stayed
+      name: i === 0 && email === allTo[0] ? (toName || undefined) : undefined,
     })),
   }
   const toLowerSet = new Set(toEmails.map(e => e.toLowerCase()))
@@ -1031,19 +1094,14 @@ export async function sendViaSendGrid(to, toName, subject, body, replyTo, ccList
       // (POST /api/email/events) turns those into per-email open/click stats.
       tracking_settings: {
         open_tracking: { enable: true }, click_tracking: { enable: true, enable_text: false },
-        // Unsubscribe, on MARKETING mail only (2026-09-28). The account's own Subscription
-        // Tracking is OFF and there are no ASM groups — checked, not assumed — so nothing
-        // the Hub sent had an opt-out link at all. Marketing Campaigns adds one; the Email
-        // API, which is what the Hub uses, does not.
-        //
-        // Gated on isBulkCategory, not on "a category exists": a password reset, a calendar
-        // invite, an internal lead alert and an Inbox 1:1 all carry categories too, and an
-        // unsubscribe footer on any of those is wrong — on a password reset it is absurd.
+        // Unsubscribe on EVERY email except password resets and team-only mail (Matt,
+        // 2026-12-14; needsUnsubscribe). The account's own Subscription Tracking is OFF and
+        // there are no ASM groups, so this is the only opt-out link the Hub's mail carries.
         //
         // html/text are supplied rather than a substitution_tag: a tag that no template
         // contains would insert nothing, which is exactly how this was missed before.
         // SendGrid swaps `<% %>` for the unsubscribe link.
-        ...(isBulkCategory(category) ? { subscription_tracking: {
+        ...(unsub ? { subscription_tracking: {
           enable: true,
           // SendGrid appends this AFTER the whole body. It sits on the LEFT, in line with
           // the first letter of the message (John, 2026-12-08): centred in a 640px box it
@@ -1070,7 +1128,45 @@ export async function sendViaSendGrid(to, toName, subject, body, replyTo, ccList
   })
 
   if (resp.status === 202) {
-    return { success: true, messageId: resp.headers.get('x-message-id') }
+    const messageId = resp.headers.get('x-message-id')
+    // The team's own copy, sent only after the real email went: same subject, body and
+    // attachments, a line on top saying who it went to, and NO tracking, so it carries no
+    // unsubscribe link and cannot touch the lead's opens, clicks or opt-out. A failure here
+    // is logged and never fails the send the lead already received.
+    let team_copy = null
+    const copyTo = [...new Set(teamCopy.map(e => e.toLowerCase()))]
+    if (copyTo.length) {
+      try {
+        const banner = teamCopyBanner(toEmails, (personalization.cc || []).map(c => c.email))
+        const copyHtml = /<body[^>]*>/i.test(_html) ? _html.replace(/<body[^>]*>/i, m => m + banner.html) : banner.html + _html
+        const r2 = await fetch('https://api.sendgrid.com/v3/mail/send', {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${SENDGRID_API_KEY}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            personalizations: [{ to: copyTo.map(email => ({ email })) }],
+            from: { email: FROM_EMAIL, name: (db.getSetting && db.getSetting('email_from_name', '')) || FROM_NAME },
+            reply_to: { email: replyTo || REPLY_TO, name: (db.getSetting && db.getSetting('email_from_name', '')) || FROM_NAME },
+            tracking_settings: {
+              open_tracking: { enable: false }, click_tracking: { enable: false, enable_text: false },
+              subscription_tracking: { enable: false },
+            },
+            subject,
+            content: [
+              { type: 'text/plain', value: banner.text + _plain },
+              { type: 'text/html', value: copyHtml },
+            ],
+            ...(_attachments.length ? { attachments: _attachments } : {}),
+          }),
+        })
+        team_copy = r2.status === 202 ? 'sent' : 'failed'
+        if (r2.status !== 202) throw new Error(`SendGrid ${r2.status}: ${(await r2.text()).substring(0, 200)}`)
+      } catch (e) {
+        team_copy = 'failed'
+        console.error('[email] team copy not sent:', e.message)
+        import('../failures.js').then(m => m.recordFailure('email', { ref: 'team-copy', summary: `Team copy of "${String(subject).slice(0, 80)}" was not sent (the email itself went)`, error: e.message })).catch(() => {})
+      }
+    }
+    return { success: true, messageId, ...(team_copy ? { team_copy } : {}) }
   }
   const errText = await resp.text()
   throw new Error(`SendGrid ${resp.status}: ${errText.substring(0, 200)}`)
@@ -1520,7 +1616,7 @@ router.post('/send-prelisting', async (req, res) => {
   if (Array.isArray(additional_cc)) ccList.push(...additional_cc.filter(Boolean))
 
   try {
-    const result = await sendViaSendGrid(to_email, to_name, subject, body, REPLY_TO, ccList, attachments)
+    const result = await sendViaSendGrid(to_email, to_name, subject, body, REPLY_TO, ccList, attachments, [], 'prelisting')
     db.run(`INSERT INTO email_log (client_id, to_email, from_email, from_name, subject, body,
       template, status, provider, provider_message_id, sent_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       [n(client?.id), to_email, FROM_EMAIL, FROM_NAME, subject, body,
@@ -1550,7 +1646,7 @@ router.post('/send-transaction', async (req, res) => {
   if (Array.isArray(additional_cc)) ccList.push(...additional_cc.filter(Boolean))
 
   try {
-    const result = await sendViaSendGrid(to_email, to_name, subject, body, REPLY_TO, ccList, attachments)
+    const result = await sendViaSendGrid(to_email, to_name, subject, body, REPLY_TO, ccList, attachments, [], 'transaction')
     const recipients = parseEmails(to_email).join(', ')
     const attachNote = Array.isArray(attachments) && attachments.length
       ? ` · ${attachments.length} attachment${attachments.length === 1 ? '' : 's'}: ${attachments.map(a => a.filename).join(', ')}`
@@ -1633,6 +1729,17 @@ router.post('/events', async (req, res) => {
       const row = db.get('SELECT id, client_id FROM email_log WHERE provider_message_id = ? AND lower(to_email) = lower(?)', [msgId, String(ev.email || '')])
         || db.get('SELECT id, client_id FROM email_log WHERE provider_message_id = ?', [msgId])
       if (!row) continue
+      // Opt-outs and bounces act on the CLIENT only when they came from one of the client's
+      // OWN addresses (email or alt_emails). The row's to_email is not enough: transaction and
+      // pre-listing rows hold a lender's or title company's address against the client, and
+      // a /send can override the recipient. Someone else unsubscribing or bouncing says
+      // nothing about the lead and must not mark the lead.
+      let fromLead = !ev.email
+      if (!fromLead && row.client_id) {
+        const cl = db.get('SELECT email, alt_emails FROM clients WHERE id = ?', [row.client_id])
+        const own = [cl?.email, ...String(cl?.alt_emails || '').split(/[,;\s]+/)].map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
+        fromLead = own.includes(String(ev.email).trim().toLowerCase())
+      }
       const occurred = ev.timestamp ? new Date(Number(ev.timestamp) * 1000).toISOString() : new Date().toISOString()
       try {
         db.run(`INSERT INTO email_events (email_id, client_id, event_type, sg_message_id, sg_event_id,
@@ -1647,13 +1754,13 @@ router.post('/events', async (req, res) => {
       touchedEmails.add(row.id)
       if (row.client_id) touchedClients.add(row.client_id)
       // Suppression: spam report / unsubscribe respects the existing marketing opt-out flag.
-      if (row.client_id && (type === 'spamreport' || type === 'unsubscribe')) {
+      if (row.client_id && fromLead && (type === 'spamreport' || type === 'unsubscribe')) {
         try { db.run('UPDATE clients SET marketing_email_opt_out=1 WHERE id=?', [row.client_id]) } catch {}
       }
       // The Hub-owned record of it (John, 2026-12-08). Sierra's next sync can reset
       // marketing_email_opt_out to 0; this flag it never touches. A send SendGrid dropped
       // because the address is on our unsubscribe list says the same thing.
-      if (row.client_id && (type === 'spamreport' || type === 'unsubscribe'
+      if (row.client_id && fromLead && (type === 'spamreport' || type === 'unsubscribe'
           || (type === 'dropped' && /unsubscribed/i.test(String(ev.reason || ''))))) {
         markHubUnsubscribed(db, row.client_id)
       }
@@ -1663,7 +1770,7 @@ router.post('/events', async (req, res) => {
       //
       // The policy decides whether this particular failure is worth stopping over - a full
       // inbox is not a dead address - and writes a tag saying why when it is.
-      if (row.client_id && (type === 'bounce' || type === 'dropped' || type === 'spamreport')) {
+      if (row.client_id && fromLead && (type === 'bounce' || type === 'dropped' || type === 'spamreport')) {
         try {
           const { applyFailure, removeFromActiveDrips } = await import('../bounce-policy.js')
           const out = applyFailure(row.client_id, {
