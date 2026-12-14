@@ -456,9 +456,7 @@ export function usableFirstName(raw) {
   return tidyName(n)
 }
 
-// ── Which sends are marketing ─────────────────────────────────────────────────────
-// (This no longer decides the unsubscribe link: needsUnsubscribe below does, since
-// 2026-12-14. The notes here record what each category is.)
+// ── Which sends are marketing, and so need an unsubscribe ─────────────────────────
 // Every automated send carries a category, but only some of them are marketing. These
 // are the bulk ones: drip campaigns (drip_<id>), automation emails (auto_<id>), and the
 // bulk composer (campaign_/bulk_). Everything else that carries a category —
@@ -477,31 +475,6 @@ export function isBulkCategory(category) {
   if (!category) return false
   const c = String(category)
   return BULK_CATEGORY.test(c) || BULK_CATEGORY_NAMES.has(c.toLowerCase())
-}
-
-// ── Which sends carry the unsubscribe link: ALL of them, with two exceptions ───────────
-// Matt, 2026-12-14: "the unsubscribe should always be on all emails regardless if it's sent
-// as bulk, drip or single email". This replaced the marketing-only rule above as the gate.
-//
-// The two exceptions exist because SendGrid's unsubscribe is ACCOUNT-WIDE (Global
-// Unsubscribes): whoever clicks it stops receiving EVERY later Hub email, of any kind.
-//   1. A password reset: an opt-out there could lock a team member out of the Hub.
-//   2. Mail addressed only to the team (lead alerts, task reminders, digests, backups):
-//      one click would silently cut that person off from all of their alerts.
-// Everyone else gets it: leads, clients, lenders, title companies, other agents.
-const NO_UNSUBSCRIBE_CATEGORIES = new Set(['password_reset'])
-const TEAM_ADDRESSES = ['johnwithmattsmithteam@gmail.com', 'mattsmithremax@gmail.com', 'matt@mattsmithteam.com']
-function teamAddressSet() {
-  const s = new Set(TEAM_ADDRESSES)
-  try { for (const u of db.all('SELECT email FROM users')) if (u.email) s.add(String(u.email).trim().toLowerCase()) } catch {}
-  return s
-}
-export function needsUnsubscribe(category, toEmails) {
-  if (NO_UNSUBSCRIBE_CATEGORIES.has(String(category || '').toLowerCase())) return false
-  const to = (toEmails || []).map(e => String(e).trim().toLowerCase()).filter(Boolean)
-  if (!to.length) return false
-  const team = teamAddressSet()
-  return to.some(e => !team.has(e))
 }
 
 // ── Logo: delivered WITH the email, not fetched when it opens ─────────────────────
@@ -798,7 +771,7 @@ export async function sendSequenceEmail(client, cfg = {}, category = null) {
   }
   // Files the step sends WITH the email (FSBO Education guides, John 2026-12-14). Loaded before
   // the first send, so a missing guide throws here and nothing goes out without it.
-  const files = cfg.attachments?.length ? loadDripAttachments(cfg.attachments) : []
+  const files = cfg.attachments ? loadDripAttachments(cfg.attachments) : []
   const fileNames = files.length ? JSON.stringify(files.map(a => ({ filename: a.filename, type: a.type }))) : null
   // One email per address, each its own message, so each address gets its own unsubscribe
   // link and its own opens/clicks. The main email goes first and decides success: if it
@@ -1058,15 +1031,19 @@ export async function sendViaSendGrid(to, toName, subject, body, replyTo, ccList
       // (POST /api/email/events) turns those into per-email open/click stats.
       tracking_settings: {
         open_tracking: { enable: true }, click_tracking: { enable: true, enable_text: false },
-        // Unsubscribe on EVERY email except password resets and team-only mail (Matt,
-        // 2026-12-14; see needsUnsubscribe). It was marketing-only from 2026-09-28. The
-        // account's own Subscription Tracking is OFF and there are no ASM groups, so this
-        // block is the only thing that puts an opt-out link on Hub email.
+        // Unsubscribe, on MARKETING mail only (2026-09-28). The account's own Subscription
+        // Tracking is OFF and there are no ASM groups — checked, not assumed — so nothing
+        // the Hub sent had an opt-out link at all. Marketing Campaigns adds one; the Email
+        // API, which is what the Hub uses, does not.
+        //
+        // Gated on isBulkCategory, not on "a category exists": a password reset, a calendar
+        // invite, an internal lead alert and an Inbox 1:1 all carry categories too, and an
+        // unsubscribe footer on any of those is wrong — on a password reset it is absurd.
         //
         // html/text are supplied rather than a substitution_tag: a tag that no template
         // contains would insert nothing, which is exactly how this was missed before.
         // SendGrid swaps `<% %>` for the unsubscribe link.
-        ...(needsUnsubscribe(category, toEmails) ? { subscription_tracking: {
+        ...(isBulkCategory(category) ? { subscription_tracking: {
           enable: true,
           // SendGrid appends this AFTER the whole body. It sits on the LEFT, in line with
           // the first letter of the message (John, 2026-12-08): centred in a 640px box it

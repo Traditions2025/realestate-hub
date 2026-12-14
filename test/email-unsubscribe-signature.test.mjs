@@ -13,13 +13,13 @@ import fs from 'node:fs'
 import { isBulkCategory, alreadySigned } from '../server/routes/email.js'
 
 // ── 1. which sends get an unsubscribe ────────────────────────────────────────────────
-test('marketing categories are classed as marketing', () => {
+test('marketing sends get an unsubscribe', () => {
   for (const c of ['drip_20', 'drip_test_20', 'auto_5', 'campaign_1', 'bulk_x',
     'home_value_followup', 'HOME_VALUE_FOLLOWUP'])
     assert.equal(isBulkCategory(c), true, c + ' is marketing and needs an opt-out')
 })
 
-test('transactional and 1:1 categories are not classed as marketing (the footer itself is now on all non-team mail)', () => {
+test('transactional and 1:1 sends never gain an opt-out footer', () => {
   // an unsubscribe link on a password reset is absurd, and on a 1:1 reply it is wrong
   for (const c of ['password_reset', 'appointment', 'inbox_notify', 'inbox_compose',
     'ai_handoff', 'fb_lead_alert', 'tc-digest-afternoon', 'sequence', null, undefined, ''])

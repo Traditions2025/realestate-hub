@@ -1,5 +1,4 @@
-// Which mail carries an unsubscribe. Marketing-only from 2026-09-28; since 2026-12-14 (Matt)
-// ALL mail except password resets and team-only mail (see needsUnsubscribe).
+// Marketing mail must carry an unsubscribe; transactional and 1:1 mail must not.
 //
 // Background: the SendGrid account's own Subscription Tracking is off and there are no
 // ASM groups, so nothing the Hub sent had an opt-out link. Marketing Campaigns adds one
@@ -30,18 +29,15 @@ test('transactional and personal sends are NOT treated as bulk', () => {
   // these are the real categories the codebase sends with
   for (const c of ['password_reset', 'appointment', 'inbox_notify', 'inbox_compose',
     'ai_handoff', 'fb_lead_alert', 'sequence', null, undefined, ''])
-    assert.equal(isBulkCategory(c), false, JSON.stringify(c) + ' is not a marketing category')
+    assert.equal(isBulkCategory(c), false, JSON.stringify(c) + ' must never gain an unsubscribe footer')
 })
 
-test('a password reset is not marketing (and needsUnsubscribe excludes it too)', () => {
+test('a password reset in particular never carries one', () => {
   assert.equal(isBulkCategory('password_reset'), false)
 })
 
-// Since 2026-12-14 (Matt) EVERY email carries the link except password resets and team-only
-// mail. needsUnsubscribe decides; test/drip-attachments.test.mjs checks it on real sends.
-// isBulkCategory above still classifies categories but no longer gates the footer.
-test('the send gates on needsUnsubscribe (recipients + category), not on a category merely existing', () => {
-  assert.match(BLOCK, /needsUnsubscribe\(category, toEmails\) \? \{ subscription_tracking:/)
+test('the send gates on isBulkCategory, not on a category merely existing', () => {
+  assert.match(BLOCK, /isBulkCategory\(category\) \? \{ subscription_tracking:/)
   assert.doesNotMatch(BLOCK, /\(category \? \{ subscription_tracking/)
 })
 
