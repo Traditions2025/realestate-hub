@@ -2,6 +2,7 @@ import { Router } from 'express'
 import fsSync from 'fs'
 import db from '../database.js'
 import { cleanEmailAttachments } from '../email-attachments.js'
+import { loadDripAttachments } from '../drip-attachments.js'
 import { fubGet, fubConfigured } from '../fub-helper.js'
 import { TRANSACTION_TEMPLATES, PRELISTING_TEMPLATES, fillMergeVars, buildMergeVars, lookupCloser } from '../transaction-email-templates.js'
 import { buildDigest, sendDigest } from '../transaction-digest.js'
@@ -768,24 +769,28 @@ export async function sendSequenceEmail(client, cfg = {}, category = null) {
     try { cards = await buildPropertyCardsLive(client, Number(cfg.max) || 4) } catch {}
     body = /\{\{properties\}\}/.test(body) ? body.replace(/\{\{properties\}\}/g, cards) : (body + cards)
   }
+  // Files the step sends WITH the email (FSBO Education guides, John 2026-12-14). Loaded before
+  // the first send, so a missing guide throws here and nothing goes out without it.
+  const files = cfg.attachments?.length ? loadDripAttachments(cfg.attachments) : []
+  const fileNames = files.length ? JSON.stringify(files.map(a => ({ filename: a.filename, type: a.type }))) : null
   // One email per address, each its own message, so each address gets its own unsubscribe
   // link and its own opens/clicks. The main email goes first and decides success: if it
   // fails the step fails as before; a failed extra address is logged and skipped.
   let sent = 0
   for (const [i, addr] of to.entries()) {
     let sgResp
-    try { sgResp = await sendViaSendGrid(addr, `${client.first_name || ''} ${client.last_name || ''}`.trim(), subject, body, cfg.reply_to || null, [], [], [], category) }
+    try { sgResp = await sendViaSendGrid(addr, `${client.first_name || ''} ${client.last_name || ''}`.trim(), subject, body, cfg.reply_to || null, [], files, [], category) }
     catch (e) { if (i === 0 && to.length === 1) throw e; console.error('[email] extra address failed', addr, e.message); continue }
     sent++
     const who = addr === client.email ? client : { ...client, email: addr }
-    logSentToInbox(who, subject, body, category ? `${category}_${Date.now()}_${client.id}${i ? '_' + i : ''}` : null)
+    logSentToInbox(who, subject, body, category ? `${category}_${Date.now()}_${client.id}${i ? '_' + i : ''}` : null, files)
     // Engagement tracking: sequence/drip sends are the bulk of Hub email volume, and they used
     // to skip email_log entirely — no message id meant the Event Webhook could never attach
     // opens/clicks. Every send now gets a row with the SendGrid message id.
     try {
-      db.run(`INSERT INTO email_log (client_id, to_email, from_email, from_name, subject, body, template, status, provider, provider_message_id, sent_by)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-        [client.id, addr, FROM_EMAIL, (db.getSetting && db.getSetting('email_from_name', '')) || FROM_NAME, subject, body, category || 'sequence', 'sent', 'sendgrid', sgResp?.messageId || null, 'drip'])
+      db.run(`INSERT INTO email_log (client_id, to_email, from_email, from_name, subject, body, template, status, provider, provider_message_id, sent_by, attachments, has_attachment)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [client.id, addr, FROM_EMAIL, (db.getSetting && db.getSetting('email_from_name', '')) || FROM_NAME, subject, body, category || 'sequence', 'sent', 'sendgrid', sgResp?.messageId || null, 'drip', fileNames, files.length ? 1 : 0])
     } catch { /* logging must never break a send */ }
   }
   if (!sent) throw new Error('send failed for every address')

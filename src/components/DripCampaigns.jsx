@@ -153,6 +153,11 @@ function DripEditor({ drip, templates, setTemplates, onClose, onSaved }) {
                   <RichTextEditor value={s.body} onChange={(b) => setStep(i, { body: b })} minHeight={140} />
                 </div>
               )}
+              {s.attachments?.length > 0 && (
+                <div style={{ marginTop: 8, fontSize: 14.5, color: 'var(--text-muted)' }}>
+                  📎 Attached to this email: {s.attachments.map(a => String(a).split('/').pop()).join(', ')}
+                </div>
+              )}
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, fontSize: 15.5 }}>
                 <input type="checkbox" checked={!!s.include_properties} onChange={e => setStep(i, { include_properties: e.target.checked })} />
                 Append the homes this contact viewed (inserts property cards where <code>{'{{properties}}'}</code> appears, or at the end)
