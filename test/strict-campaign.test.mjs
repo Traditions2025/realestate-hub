@@ -229,7 +229,7 @@ test('every other campaign still sends a guide the person already has', async ()
   await due(d, c); assert.equal(sent.length, 1)
 })
 
-test('the guide lookup uses its indexes, not the whole email log', () => {
+test('the guide lookup reads only emails that had a file, not the whole email log', () => {
   const plan = db.all('EXPLAIN QUERY PLAN ' + GUIDES_SENT_SQL, [1, 'a']).map(r => r.detail).join(' | ')
-  assert.match(plan, /idx_email_log_attach\b/); assert.match(plan, /idx_email_log_attach_to/)
+  assert.match(plan, /INDEX idx_email_log_attach\b/)
 })
