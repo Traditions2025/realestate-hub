@@ -9,9 +9,8 @@
 //     server/assets/drip-attachments/ (server/drip-attachments.js).
 //
 // Nobody is enrolled. Enrolling is a separate, deliberate step: the trigger is John's call.
-// pause_on_reply is OFF per the spec's stop rule: a normal reply does not end the sequence
-// (the FSBO text campaign's rule). The Hub's own guards still apply on every send: 30-day
-// hold after the lead emails us, 1 email a day / 2 a week, holidays, one active drip per lead.
+// pause_on_reply is 2 (John, 2026-12-15): an email reply pauses it, a text reply does not, and a
+// STOP text removes them. The Hub's own guards still apply on every send: 1 email a day / 2 a week, holidays, one active drip per lead.
 //
 // Usage: node scripts/fsbo-education-sequence.mjs [--dry] [--base <url>]
 // Production only after John approves the release.
@@ -74,8 +73,8 @@ const drips = await api('GET', '/api/drips')
 const hitDrip = (Array.isArray(drips) ? drips : []).find(d => d.name === CAMPAIGN)
 const dripPayload = {
   name: CAMPAIGN,
-  description: '13 FSBO seller-education emails from Matt, one every 7 days. Each carries its Science of Selling a Home guide as a PDF attachment. A normal reply does not stop it; no automated replies.',
-  steps, pause_on_reply: 0,
+  description: '13 FSBO seller-education emails from Matt, one every 7 days. Each carries its Science of Selling a Home guide as a PDF attachment. An email reply pauses it, a text reply does not, and a STOP text removes them.',
+  steps, pause_on_reply: 2,
 }
 let dripId
 if (hitDrip) { await api('PUT', `/api/drips/${hitDrip.id}`, dripPayload); dripId = hitDrip.id }

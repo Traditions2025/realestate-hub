@@ -22,14 +22,15 @@ export function isStopStatus(status) {
   return STOP_STATUSES.has(String(status || '').toLowerCase())
 }
 
-// Remove a lead from every active drip + automation enrollment. Idempotent:
+// Remove a lead from every active or paused drip + every active automation enrollment. Paused counts:
+// somebody who texts STOP while a reply has them paused must not get the next email if resumed later. Idempotent:
 // if the lead has no active enrollments it is a cheap no-op. Returns the
 // number of drip and automation enrollments that were actually stopped.
 export function stopSequencesForClient(clientId, reason = 'lead marked junk') {
   const id = Number(clientId)
   if (!id) return { drips: 0, automations: 0 }
   const d = db.run(
-    "UPDATE drip_enrollments SET status='removed', completed_at=? WHERE client_id=? AND status='active'",
+    "UPDATE drip_enrollments SET status='removed', completed_at=? WHERE client_id=? AND status IN ('active','paused')",
     [nowIso(), id])
   const a = db.run(
     "UPDATE automation_enrollments SET status='removed', exit_reason=?, completed_at=?, next_run_at=NULL WHERE client_id=? AND status IN ('active','waiting')",
@@ -46,7 +47,7 @@ export function purgeStopStatusEnrollments() {
   const ph = list.map(() => '?').join(',')
   const d = db.run(
     `UPDATE drip_enrollments SET status='removed', completed_at=?
-       WHERE status='active' AND client_id IN (SELECT id FROM clients WHERE lower(status) IN (${ph}))`,
+       WHERE status IN ('active','paused') AND client_id IN (SELECT id FROM clients WHERE lower(status) IN (${ph}))`,
     [nowIso(), ...list])
   const a = db.run(
     `UPDATE automation_enrollments SET status='removed', exit_reason='stop-status backfill', completed_at=?, next_run_at=NULL

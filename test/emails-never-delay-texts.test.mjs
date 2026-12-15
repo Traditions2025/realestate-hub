@@ -88,6 +88,32 @@ test('a STOP text takes them out of the emails', async () => {
   assert.equal(row(id).status, 'removed'); await due(id); assert.equal(sent.length, 0)
 })
 
+test('a STOP text also removes someone whose emails are paused, so a later resume sends nothing', async () => {
+  const c = lead(), id = enroll(await mkDrip(2), c)
+  inbound(c, 'email', '2027-02-10T15:30:00.000Z'); assert.equal((await due(id)).status, 'paused')
+  applyOptOut(c.id, 'stop'); for (let i = 0; i < 50 && row(id).status === 'paused'; i++) await new Promise(r => setTimeout(r, 20))
+  assert.equal(row(id).status, 'removed')
+  db.run("UPDATE clients SET status='watch' WHERE id=?", [c.id]); await api('POST', `/enrollments/${id}/resume`)
+  await due(id); assert.equal(sent.length, 0)
+})
+
+test('a reply that came in while somebody had them paused by hand still pauses and alerts after Resume', async () => {
+  for (const mode of [1, 2]) {
+    const c = lead(), id = enroll(await mkDrip(mode), c)
+    await api('POST', `/enrollments/${id}/pause`); inbound(c, 'email', '2027-02-10T15:30:00.000Z'); await api('POST', `/enrollments/${id}/resume`)
+    assert.equal((await due(id)).status, 'paused'); assert.equal(sent.length, 0)
+    assert.ok(db.get("SELECT id FROM notifications WHERE type='drip_reply' AND client_id=?", [c.id]))
+  }
+})
+
+test('a text a person sent still holds the texts back', async () => {
+  for (const [f, check] of Object.values(PLANS)) {
+    const c = lead(f)
+    db.run("INSERT INTO communications (client_id, direction, channel, external_id, occurred_at, preview, sent_by_type) VALUES (?,'outgoing','text',?,?,'Hi','human')", [c.id, 'sms_' + c.id, new Date().toISOString()])
+    assert.match(String(await check(c)), HELD)
+  }
+})
+
 test('campaigns that pause on any reply still pause on a text, and the setting survives an unrelated edit', async () => {
   const one = await mkDrip(1), two = await mkDrip(2), c = lead(), id = enroll(one, c)
   inbound(c, 'text', '2027-02-10T15:30:00.000Z')

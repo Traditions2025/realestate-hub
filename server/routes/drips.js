@@ -196,7 +196,7 @@ async function advanceDrip(enr) {
     const channels = Number(drip.pause_on_reply) === 2 ? "'email'" : "'text','email'"
     const reply = db.get(`SELECT id, channel, occurred_at, preview FROM communications WHERE client_id=? AND direction='incoming' AND channel IN (${channels}) AND replace(occurred_at,' ','T') > ? ORDER BY occurred_at ASC LIMIT 1`, [enr.client_id, since])
     if (reply) {
-      db.run("UPDATE drip_enrollments SET status='paused', next_run_at=NULL WHERE id=?", [enr.id])
+      db.run("UPDATE drip_enrollments SET status='paused', next_run_at=NULL, last_error=? WHERE id=?", [REPLY_PAUSE, enr.id])
       const name = `${client.first_name || ''} ${client.last_name || ''}`.trim() || 'Lead'
       const taskTitle = `Replied during ${drip.name} — ${name}`
       try {
@@ -439,6 +439,8 @@ router.get('/:id', (req, res) => {
   d.steps = parse(d.steps, []); d.stats = dripStats(d.id)
   res.json(d)
 })
+// Written on the enrollment when a reply paused it, so Resume can tell that apart from a pause by hand.
+const REPLY_PAUSE = 'Paused: they replied'
 // 0 = a reply does not pause it, 1 = any text or email reply does, 2 = only an email reply does
 const replyMode = (v) => (Number(v) === 2 ? 2 : (v ? 1 : 0))
 router.post('/', (req, res) => {
@@ -507,7 +509,10 @@ router.post('/enrollments/:eid/resume', (req, res) => {
     const step = parse(d?.steps, [])[e.current_step] || { send_time: '09:00' }
     next = nextSendIso(Date.now(), { ...step, delay_days: 0 })
   }
-  db.run("UPDATE drip_enrollments SET status='active', next_run_at=?, resumed_at=? WHERE id=?", [next, nowIso(), e.id])
+  // Resuming after a reply means a person has read the conversation, so those replies are done with.
+  // After a pause by hand they are not: a reply that came in meanwhile must still pause and alert.
+  const seen = e.last_error === REPLY_PAUSE ? nowIso() : e.resumed_at
+  db.run("UPDATE drip_enrollments SET status='active', next_run_at=?, resumed_at=?, last_error=NULL WHERE id=?", [next, seen, e.id])
   res.json({ success: true, status: 'active', next_run_at: next })
 })
 // Delay the next email either by a preset { days } OR to an exact { until: 'YYYY-MM-DD' }.

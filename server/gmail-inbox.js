@@ -10,6 +10,7 @@ import { simpleParser } from 'mailparser'
 import db, { getSetting, setSetting } from './database.js'
 import { sendViaSendGrid } from './routes/email.js'
 import { classifyEmail, rescueThreadParents } from './email-is-human.js'
+import { NOT_CAMPAIGN_EMAIL_SQL } from './lead-sequences.js'
 
 const esc = (s) => String(s == null ? '' : s).replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))
 
@@ -380,7 +381,9 @@ export function logDirectOutboundEmail(mailboxUser, parsed, whenIso, { excludeSt
       if (excludeStatuses.includes(st)) continue
     }
     // proximity dedupe: an outgoing email to this client with the same subject ±45 min
+    // (a campaign email does not count: Matt's "Re:" to one is his own message, not a copy of it)
     const near = db.all(`SELECT id, subject FROM communications WHERE client_id=? AND channel='email' AND direction='outgoing'
+      AND ${NOT_CAMPAIGN_EMAIL_SQL}
       AND datetime(occurred_at) BETWEEN datetime(?, '-45 minutes') AND datetime(?, '+45 minutes')`, [c.id, whenIso, whenIso])
       .some(r => String(r.subject || '').replace(/^\s*((re|fwd?)\s*:\s*)+/i, '').trim().toLowerCase() === subjNorm)
     if (near) continue
