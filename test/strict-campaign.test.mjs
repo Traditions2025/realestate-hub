@@ -194,6 +194,14 @@ for (const [name, [f, setup, want]] of Object.entries(ON_DUP)) {
     if (want) assert.match(why, want); else assert.equal(why, undefined)
   })
 }
+test('strict: a merged record that is marked Do Not Contact or Not in Market LATER still stops it', async () => {
+  for (const st of ['donotcontact', 'not_in_market']) {
+    const email = `late${++n}@example.com`, keep = lead({ email }), dup = lead({ email }); await merge(keep, dup)
+    assert.equal(dripBlockReason(drip(1), keep), null)
+    db.run('UPDATE clients SET status=? WHERE id=?', [st, dup])          // what the Sierra sync does
+    assert.match(dripBlockReason(drip(1), keep).reason, new RegExp(st))
+  }
+})
 test('strict: a duplicate with a different email that unsubscribed also counts once merged', async () => {
   const keep = lead(), dup = lead({ hub_email_unsubscribed: 1 }); await merge(keep, dup)
   assert.match(dripBlockReason(drip(1), keep).reason, /opted out/)
@@ -283,6 +291,8 @@ test('strict: a pre-listing marked Listed counts until a deal at that address en
   assert.match(dripBlockReason(d, c).reason, /pre-listing/)
   db.run("INSERT INTO transactions (property_address, property_status) VALUES ('77 oak st ','Closed')")
   assert.equal(dripBlockReason(d, c), null)
+  db.run("INSERT INTO transactions (property_address, property_status) VALUES ('77 Oak St','Active')")   // sold it to them years ago, listing it now
+  assert.match(dripBlockReason(d, c).reason, /pre-listing/)
 })
 
 test('the other-record lookup is indexed, so adding many people does not freeze the Hub', () => {

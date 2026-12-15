@@ -31,12 +31,15 @@ const saidNo = (id) => {
 const DONE = "('closed','cancelled','canceled','expired','withdrawn','migrated')"
 const OPEN_DEAL = `NOT (lower(COALESCE(t.property_status,'')) LIKE 'closed%' OR lower(COALESCE(t.property_status,'')) LIKE 'terminated%'
   OR lower(COALESCE(t.property_status,'')) LIKE 'cancel%' OR lower(COALESCE(t.property_status,'')) IN ('expired','withdrawn'))`
+const SAME_HOME = 'lower(trim(t.property_address)) = lower(trim(p.property_address))'
 function workingWithUs(c) {
   if (db.get(`SELECT id FROM listings WHERE (client_id=? OR lower(trim(COALESCE(seller_email,'')))=?) AND lower(COALESCE(stage,'')) NOT IN ${DONE} LIMIT 1`, [c.id, sameEmail(c) || '-'])) return 'has a listing with our team'
-  // A pre-listing marked "Listed" is a live listing until a deal at that address has ended.
+  // A pre-listing marked "Listed" is a live listing until the deal at that address has ended (and no
+  // other one there is open: we may have sold them the same house years ago).
   if (db.get(`SELECT p.id FROM pre_listings p WHERE p.client_id=? AND lower(COALESCE(p.status,'')) NOT IN ${DONE}
-      AND NOT (lower(COALESCE(p.status,'')) = 'listed' AND EXISTS (SELECT 1 FROM transactions t
-        WHERE lower(trim(t.property_address)) = lower(trim(p.property_address)) AND NOT (${OPEN_DEAL}))) LIMIT 1`, [c.id])) return 'has a pre-listing with our team'
+      AND NOT (lower(COALESCE(p.status,'')) = 'listed'
+        AND EXISTS (SELECT 1 FROM transactions t WHERE ${SAME_HOME} AND NOT (${OPEN_DEAL}))
+        AND NOT EXISTS (SELECT 1 FROM transactions t WHERE ${SAME_HOME} AND ${OPEN_DEAL})) LIMIT 1`, [c.id])) return 'has a pre-listing with our team'
   if (db.get(`SELECT t.id FROM transactions t WHERE ${OPEN_DEAL}
       AND (t.client_id=? OR t.id IN (SELECT transaction_id FROM transaction_people WHERE client_id=?)) LIMIT 1`, [c.id, c.id])) return 'has an open transaction with our team'
   return null
@@ -53,12 +56,13 @@ function recordBlock(c, status) {
   return workingWithUs(c) || saidNo(c.id)
 }
 
-// Merging archives the extra record, so its own status says nothing. What it was before is in the
-// merge's log line; only "do not contact" and "not in market" are the person speaking.
-function statusBeforeMerge(c) {
+// Merging archives the extra record, so "archived" there says nothing. Only "do not contact" and
+// "not in market" are the person speaking: from before the merge (its log line), or on the record
+// now, because the Sierra sync still writes to merged records and some merges keep the old status.
+function mergedStatus(c) {
   const log = db.get("SELECT details FROM activity_log WHERE action='merged' AND entity_type='client' AND entity_id=? ORDER BY id DESC LIMIT 1", [c.id])
   const was = (/"status":"([^"]*)"/.exec(log?.details || '')?.[1] || '').toLowerCase()
-  return ['donotcontact', 'not_in_market'].includes(was) ? was : ''
+  return [String(c.status || '').toLowerCase(), was].find(s => s === 'donotcontact' || s === 'not_in_market') || ''
 }
 
 // Every other record of this person: same email, or merged into this one.
@@ -75,7 +79,7 @@ export function strictCampaignBlock(client) {
   if (own) return own
   for (const twin of otherRecords(client)) {
     const why = (twin.email_status === 'WrongAddress' && sameEmail(twin) === sameEmail(client) && 'the email is marked a bad address')
-      || recordBlock(twin, twin.merged_into ? statusBeforeMerge(twin) : String(twin.status || '').toLowerCase())
+      || recordBlock(twin, twin.merged_into ? mergedStatus(twin) : String(twin.status || '').toLowerCase())
     if (why) return `${why} (on their other record, lead #${twin.id})`
   }
   return null
