@@ -2164,6 +2164,7 @@ export async function initDb() {
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_status ON email_log(status)') } catch {}
   // "Which guides has this person already had?" (server/strict-campaign.js) reads only these rows.
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_attach ON email_log(client_id) WHERE has_attachment = 1') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_attach_to ON email_log(lower(to_email)) WHERE has_attachment = 1') } catch {}
   for (const [name, type] of [
     ['last_email_opened_at', 'TEXT'], ['last_email_clicked_at', 'TEXT'],
     ['email_open_count', 'INTEGER DEFAULT 0'], ['email_click_count', 'INTEGER DEFAULT 0'],

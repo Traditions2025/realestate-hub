@@ -25,6 +25,8 @@ await initDb()
 const db = (await import('../server/database.js')).default
 const { enrollInDrip, dripBlockReason, dripTick } = await import('../server/routes/drips.js')
 
+const { GUIDES_SENT_SQL } = await import('../server/strict-campaign.js')
+
 const G7 = 'fsbo-education/07 - Understanding Buyer Psychology.pdf', G14 = 'fsbo-education/14 - Which Home Improvements Are Actually Worth the Money.pdf'
 const drip = (strict, files = [G14, G7], reply = 0) => db.run('INSERT INTO drip_campaigns (name, steps, strict_checks, pause_on_reply) VALUES (?,?,?,?)',
   ['D' + Math.random(), JSON.stringify(files.map((f, i) => ({ subject: 'Guide', body: '<p>Hi {{first_name}},</p>', attachments: [f], delay_days: i ? 30 : 0, send_time: '09:00', send_time_end: '17:00' }))), strict, reply]).lastInsertRowid
@@ -144,6 +146,78 @@ test('strict: a reply still pauses it and hands over, even if their status chang
   const e = await due(d, c); assert.equal(sent.length, 0); assert.equal(e.status, 'paused')
 })
 
+// ---- found by the independent review, 2026-12-15: one person can have two lead records ----
+for (const [name, f] of Object.entries({
+  'unsubscribed': { hub_email_unsubscribed: 1 }, 'Do Not Contact': { status: 'donotcontact' }, 'junk': { status: 'Junk' },
+  'under contract': { status: 'pending' }, 'bad address': { email_status: 'WrongAddress' },
+})) {
+  test(`strict: another record with the same email is ${name}`, async () => {
+    const d = drip(1), c = lead({ email: `twin${++n}@example.com` }); assert.ok(enrollInDrip(d, c))
+    const email = db.get('SELECT email FROM clients WHERE id=?', [c]).email
+    lead({ ...f, email: ' ' + email.toUpperCase() })
+    const e = await due(d, c)
+    assert.equal(sent.length, 0); assert.equal(e.status, 'removed'); assert.match(e.last_error, /other record/)
+    assert.ok(dripBlockReason(drip(1), c).reason)
+  })
+}
+
+test('strict: a duplicate merged away only counts for its opt-out, not for being archived', () => {
+  const a = lead({ email: 'merged1@example.com' }); lead({ email: 'merged1@example.com', status: 'archived', merged_into: a })
+  assert.ok(enrollInDrip(drip(1), a))
+  const b = lead({ email: 'merged2@example.com' }); lead({ email: 'merged2@example.com', status: 'archived', merged_into: b, hub_email_unsubscribed: 1 })
+  assert.match(dripBlockReason(drip(1), b).reason, /opted out/)
+  assert.match(dripBlockReason(drip(1), lead({ merged_into: a })).reason, /merged/)
+})
+
+test('strict: a co-seller, a pre-listing and a listing matched by email all stop it; an expired deal does not', () => {
+  const d = drip(1), co = lead(), pre = lead(), mail = lead({ email: 'owner@example.com' }), old = lead()
+  const tx = s => db.run('INSERT INTO transactions (property_address, property_status) VALUES (?,?)', ['9 X St', s]).lastInsertRowid
+  db.run("INSERT INTO transaction_people (transaction_id, client_id, name, role) VALUES (?,?,'T','co-seller')", [tx('Under Contract'), co])
+  db.run("INSERT INTO transaction_people (transaction_id, client_id, name, role) VALUES (?,?,'T','seller')", [tx('Expired'), old])
+  db.run("INSERT INTO pre_listings (property_address, status, client_id) VALUES ('2 P St','New',?)", [pre])
+  db.run("INSERT INTO listings (property_address, stage, seller_email) VALUES ('3 L St','active','Owner@Example.com')")
+  assert.match(dripBlockReason(d, co).reason, /transaction/); assert.match(dripBlockReason(d, pre).reason, /pre-listing/)
+  assert.match(dripBlockReason(d, mail).reason, /listing/); assert.ok(enrollInDrip(d, old))
+})
+
+test('strict: refusals on the Off Market texts and to the AI count, and so do plain-text tags', () => {
+  const d = drip(1), om = lead(), ai = lead()
+  db.run("INSERT INTO fsbo_om_campaign (client_id, response_class) VALUES (?, 'NOT_INTERESTED')", [om])
+  db.run("INSERT INTO ai_lead_state (client_id, ai_state) VALUES (?, 'NOT_INTERESTED')", [ai])
+  for (const c of [om, ai]) assert.match(dripBlockReason(d, c).reason, /not interested/)
+  assert.match(dripBlockReason(d, lead({ tags: 'Realist, NO_MARKETING' })).reason, /NO_MARKETING/)
+  assert.match(dripBlockReason(d, lead({ tags: '["Import", "Opted Out - Emails", "Cedar Ra' })).reason, /Opted Out/)
+})
+
+test('strict: a guide they got yesterday still leaves 30 days before the next email', async () => {
+  const d = drip(1, [G7, G14]), c = lead({ email: 'spaced@example.com' }); enrollInDrip(d, c)
+  db.run("INSERT INTO email_log (client_id,to_email,template,status,attachments,has_attachment,sent_at) VALUES (999999,'Spaced@Example.com','manual','sent',?,1,'2027-02-09 16:00:00')", [JSON.stringify([{ filename: G7.split('/').pop() }])])
+  const e = await due(d, c), days = (Date.parse(e.next_run_at) - Date.now()) / 86400000
+  assert.equal(sent.length, 0); assert.equal(e.current_step, 1); assert.ok(days > 28 && days < 30, `next in ${days} days`)
+})
+
+test('strict: someone paused on another campaign is not added too', () => {
+  const other = drip(0), c = lead(); const id = enrollInDrip(other, c)
+  db.run("UPDATE drip_enrollments SET status='paused' WHERE id=?", [id])
+  assert.match(dripBlockReason(drip(1), c).reason, /already in an active drip/)
+  assert.equal(dripBlockReason(drip(0), c), null, 'other campaigns keep their own rule')
+})
+
+test('strict: it steps aside for FSBO Education when they become an FSBO, and only then', async () => {
+  const d = drip(1), fsbo = drip(0), c = lead(); enrollInDrip(d, c)
+  assert.match(dripBlockReason(fsbo, c).reason, /already in an active drip/)
+  db.run("UPDATE clients SET fsbo_status='Available' WHERE id=?", [c])
+  assert.ok(enrollInDrip(fsbo, c))
+  assert.equal((await due(d, c)).status, 'removed'); assert.equal(enr(fsbo, c).status, 'active')
+})
+
+test('strict: three failed tries, then it pauses instead of retrying for good', async () => {
+  const d = drip(1, ['fsbo-education/99 - Missing.pdf', G7]), c = lead(); enrollInDrip(d, c)
+  for (const st of ['active', 'active', 'paused']) assert.equal((await due(d, c)).status, st)
+  assert.equal(sent.length, 0); assert.match(enr(d, c).last_error, /try 3.*not found/)
+  assert.ok(db.get("SELECT id FROM notifications WHERE type='drip_failed' AND client_id=?", [c]))
+})
+
 test('every other campaign is unchanged: opt-outs and statuses do not stop it', async () => {
   const d = drip(0), c = lead({ marketing_email_opt_out: 1, email_status: 'OptedOut', status: 'prime', mls_status: 'Active' })
   assert.ok(enrollInDrip(d, c)); await due(d, c); assert.equal(sent.length, 1)
@@ -155,7 +229,7 @@ test('every other campaign still sends a guide the person already has', async ()
   await due(d, c); assert.equal(sent.length, 1)
 })
 
-test('the guide lookup uses its index, not the whole email log', () => {
-  const plan = db.all("EXPLAIN QUERY PLAN SELECT attachments FROM email_log WHERE client_id = 1 AND has_attachment = 1 AND status = 'sent'").map(r => r.detail).join(' ')
-  assert.match(plan, /idx_email_log_attach/)
+test('the guide lookup uses its indexes, not the whole email log', () => {
+  const plan = db.all('EXPLAIN QUERY PLAN ' + GUIDES_SENT_SQL, [1, 'a']).map(r => r.detail).join(' | ')
+  assert.match(plan, /idx_email_log_attach\b/); assert.match(plan, /idx_email_log_attach_to/)
 })
