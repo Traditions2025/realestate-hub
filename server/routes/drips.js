@@ -422,11 +422,11 @@ router.put('/:id', (req, res) => {
   const b = req.body || {}
   const cur = db.get('SELECT * FROM drip_campaigns WHERE id=?', [Number(req.params.id)])
   if (!cur) return res.status(404).json({ error: 'Drip not found' })
-  db.run("UPDATE drip_campaigns SET name=?, description=?, steps=?, pause_on_reply=?, all_emails=?, strict_checks=?, updated_at=datetime('now') WHERE id=?",
+  db.run("UPDATE drip_campaigns SET name=?, description=?, steps=?, pause_on_reply=?, strict_checks=?, all_emails=?, updated_at=datetime('now') WHERE id=?",
     [b.name ?? cur.name, b.description ?? cur.description, JSON.stringify(b.steps ?? parse(cur.steps, [])),
      b.pause_on_reply === undefined ? (cur.pause_on_reply || 0) : (b.pause_on_reply ? 1 : 0),
-     b.all_emails === undefined ? (cur.all_emails || 0) : (b.all_emails ? 1 : 0),
-     b.strict_checks === undefined ? (cur.strict_checks || 0) : (b.strict_checks ? 1 : 0), Number(req.params.id)])
+     b.strict_checks === undefined ? (cur.strict_checks || 0) : (b.strict_checks ? 1 : 0),
+     b.all_emails === undefined ? (cur.all_emails || 0) : (b.all_emails ? 1 : 0), Number(req.params.id)])
   res.json({ success: true })
 })
 router.delete('/:id', (req, res) => {
