@@ -6,7 +6,7 @@ import { bumpPastNoEmailDays, isNoEmailDay } from '../holidays.js'
 import { emailCapBlock, emailCapState, weeklyEmailCap, dailyEmailCap } from '../email-cap.js'
 import { isStopStatus } from '../lead-sequences.js'
 import { automationTasksEnabled } from '../automation-tasks.js'
-import { strictCampaignBlock, sameEmailEnrolled, guidesAlreadySent } from '../strict-campaign.js'
+import { strictCampaignBlock, onAnotherCampaign, guidesReceived, stepGuides, isPermanentSendError } from '../strict-campaign.js'
 
 const router = Router()
 const parse = (s, d) => { try { return s ? JSON.parse(s) : d } catch { return d } }
@@ -99,7 +99,7 @@ export function dripBlockReason(dripId, clientId, opts = {}) {
   }
   if (cli && drip.strict_checks) {
     const full = db.get('SELECT * FROM clients WHERE id = ?', [Number(clientId)])
-    const strict = strictCampaignBlock(full) || sameEmailEnrolled(full)
+    const strict = strictCampaignBlock(full) || onAnotherCampaign(full, dripId)
     if (strict) return { reason: strict }
   }
   // One drip per lead by default: never stack a second active campaign on a contact.
@@ -125,12 +125,11 @@ export function dripBlockReason(dripId, clientId, opts = {}) {
     // ...and symmetrically, a concurrent campaign is not "the one drip" either. Being in
     // Home Value must not be what blocks a lead from joining Lifelong Friends, or the
     // exception would just move the problem one campaign along.
-    // A strict campaign also waits for a PAUSED one (they replied; a person has them). And a
-    // strict campaign that is about to let this person go (now an FSBO, listed, opted out) is
+    // A strict campaign that is about to let this person go (now an FSBO, listed, opted out) is
     // not "the one drip": its next check removes it, so it must not hold up the right campaign.
     const others = db.all(`SELECT e.drip_id, d.name, d.strict_checks FROM drip_enrollments e
       JOIN drip_campaigns d ON d.id = e.drip_id
-      WHERE e.client_id = ? AND e.status IN (${drip.strict_checks ? "'active','paused'" : "'active'"}) AND COALESCE(d.allow_concurrent, 0) = 0`, [clientId])
+      WHERE e.client_id = ? AND e.status = 'active' AND COALESCE(d.allow_concurrent, 0) = 0`, [clientId])
     const activeOther = others.find(o => !o.strict_checks || !strictCampaignBlock(db.get('SELECT * FROM clients WHERE id = ?', [Number(clientId)])))
     if (activeOther) {
       return { reason: `already in an active drip${activeOther.name ? ` (${activeOther.name})` : ''} — one drip per lead` }
@@ -211,23 +210,29 @@ async function advanceDrip(enr) {
   // STRICT campaign: look at the person again before every email (strict-campaign.js). After
   // the reply check, so somebody who wrote to us is still handed to a person with an alert.
   if (drip.strict_checks) {
-    const why = strictCampaignBlock(client) || emailHardBlock(client)
+    const why = strictCampaignBlock(client) || emailHardBlock(client) || onAnotherCampaign(client, enr.drip_id)
     if (why) {
       db.run("UPDATE drip_enrollments SET status='removed', completed_at=?, next_run_at=NULL, last_error=? WHERE id=?", [nowIso(), why, enr.id])
       db.run('INSERT INTO activity_log (action, entity_type, entity_id, details) VALUES (?,?,?,?)',
         ['drip_removed', 'client', enr.client_id, `${drip.name} stopped before email ${idx + 1}: ${why}`])
       return
     }
+    const got = guidesReceived(client), mine = stepGuides(step)
+    const DAY = 86400000
     // They already have this guide from another campaign: move on to the next one, no email.
-    const had = guidesAlreadySent(client, step)
-    if (had) {
+    if (mine.length && mine.every(g => got.has(g))) {
       db.run('INSERT INTO activity_log (action, entity_type, entity_id, details) VALUES (?,?,?,?)',
         ['drip_skipped', 'client', enr.client_id, `${drip.name} email ${idx + 1} skipped: they already have this guide`])
       const rest = steps[idx + 1]
       if (!rest) return db.run("UPDATE drip_enrollments SET status='completed', current_step=?, completed_at=?, next_run_at=NULL WHERE id=?", [idx + 1, nowIso(), enr.id])
-      // Keep the spacing: count the next email's wait from the day they got this guide.
-      const from = Math.max(had + (Number(rest.delay_days) || 0) * 86400000, Date.now())
-      return db.run('UPDATE drip_enrollments SET current_step=?, next_run_at=? WHERE id=?', [idx + 1, nextSendIso(from, { ...rest, delay_days: 0 }), enr.id])
+      return db.run('UPDATE drip_enrollments SET current_step=?, next_run_at=? WHERE id=?', [idx + 1, nextSendIso(Date.now(), { ...rest, delay_days: 0 }), enr.id])
+    }
+    // Somebody sent one of this campaign's guides early: keep the same gap after it. The day of
+    // slack is for send times, which move around inside the 9 to 5 window.
+    const last = Math.max(0, ...steps.flatMap(stepGuides).map(g => got.get(g) || 0))
+    const gap = (Number(step.delay_days) || 0) * DAY
+    if (last && Date.now() < last + gap - DAY) {
+      return db.run('UPDATE drip_enrollments SET next_run_at=? WHERE id=?', [nextSendIso(last + gap, { ...step, delay_days: 0 }), enr.id])
     }
   }
 
@@ -292,16 +297,11 @@ async function advanceDrip(enr) {
       if (prior) db.run('UPDATE drip_executions SET status=?, sent_at=?, error=? WHERE id=?', [status, nowIso(), res.ok ? null : res.reason, prior.id])
       else db.run('INSERT INTO drip_executions (enrollment_id, drip_id, step_index, idempotency_key, status, error) VALUES (?,?,?,?,?,?)', [enr.id, enr.drip_id, idx, key, status, res.ok ? null : res.reason])
     } catch (e) {
-      // STRICT campaign: three tries, then stop and tell somebody. (The shared path below deletes
-      // the failed row, so its own limit of 3 is never reached and it retries for good.)
-      if (drip.strict_checks) {
-        const tries = (Number(/^try (\d+)/.exec(prior?.error || '')?.[1]) || 0) + 1
-        const err = `try ${tries}: ${e.message}`
-        if (prior) db.run("UPDATE drip_executions SET status='failed', error=? WHERE id=?", [err, prior.id])
-        else db.run("INSERT INTO drip_executions (enrollment_id, drip_id, step_index, idempotency_key, status, error) VALUES (?,?,?,?,'failed',?)", [enr.id, enr.drip_id, idx, key, err])
-        if (tries < 3) return db.run('UPDATE drip_enrollments SET next_run_at=?, last_error=? WHERE id=?', [new Date(Date.now() + 15 * 60000).toISOString(), err, enr.id])
-        db.run("UPDATE drip_enrollments SET status='paused', next_run_at=NULL, last_error=? WHERE id=?", [err, enr.id])
-        try { const { notify } = await import('../notifications.js'); notify({ type: 'drip_failed', title: `${drip.name}: email ${idx + 1} could not be sent`, body: `Paused after 3 tries. ${e.message}`, link: `/clients/${enr.client_id}`, client_id: enr.client_id, dedupKey: `dripfail_${enr.id}_${idx}` }) } catch {}
+      // STRICT campaign: an error that trying again cannot fix pauses this person and tells
+      // somebody. Outages and rate limits fall through to the normal 15-minute retry below.
+      if (drip.strict_checks && isPermanentSendError(e)) {
+        db.run("UPDATE drip_enrollments SET status='paused', next_run_at=NULL, last_error=? WHERE id=?", [e.message, enr.id])
+        try { const { notify } = await import('../notifications.js'); notify({ type: 'drip_failed', title: `${drip.name}: email ${idx + 1} could not be sent`, body: `Paused for this person. ${e.message}`, link: `/clients/${enr.client_id}`, client_id: enr.client_id, dedupKey: `dripfail_${enr.id}_${idx}_${nowIso().slice(0, 10)}` }) } catch {}
         return
       }
       // hard failure -> record + retry in ~15 min, up to a few times

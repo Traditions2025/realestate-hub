@@ -2368,6 +2368,9 @@ export async function initDb() {
   // last visit reads its rows in index order instead of one sequential scan.
   try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_fub_activity ON clients(last_fub_activity_at DESC)') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_sierra_upd ON clients(sierra_update_date DESC)') } catch {}
+  // "Does this person have another record?" (server/strict-campaign.js): 63 ms a lead without these.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_email_key ON clients(lower(trim(email)))') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_merged_into ON clients(merged_into) WHERE merged_into IS NOT NULL') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_clients_status_visit ON clients(status, last_fub_activity_at DESC)') } catch {}
 
   // Migration: add notes_log + completed_at to tasks

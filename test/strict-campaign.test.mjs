@@ -1,5 +1,6 @@
 // Potential Seller Education (2026-12-15): a "strict" campaign never emails opt-outs and looks
 // at the person again before EVERY email. Every other campaign must behave exactly as before.
+import express from 'express'
 import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import os from 'os'
@@ -14,7 +15,11 @@ process.env.ANTHROPIC_API_KEY = ''
 
 // Every outbound request is captured here. Nothing leaves the machine.
 const sent = []
+let sgStatus = 202
+const realFetch = globalThis.fetch
 globalThis.fetch = async (url, init) => {
+  if (/127\.0\.0\.1/.test(String(url))) return realFetch(url, init)
+  if (sgStatus !== 202) return new Response('no', { status: sgStatus })
   if (/sendgrid/.test(String(url)) && init?.method === 'POST') sent.push(JSON.parse(init.body))
   return new Response('', { status: 202, headers: { 'x-message-id': 'm' + sent.length } })
 }
@@ -102,7 +107,7 @@ test('strict: a cancelled or expired listing is not a stop by itself', () => {
 
 test('strict: one email address gets one copy, even on two lead records', () => {
   const d = drip(1); assert.ok(enrollInDrip(d, lead({ email: 'Pair@example.com' })))
-  assert.match(dripBlockReason(d, lead({ email: 'pair@example.com ' })).reason, /same email/)
+  assert.match(dripBlockReason(d, lead({ email: 'pair@example.com ' })).reason, /already on .*other record/)
 })
 
 test('strict: sends the email with its guide, then waits 30 days', async () => {
@@ -161,17 +166,44 @@ for (const [name, f] of Object.entries({
   })
 }
 
-test('strict: a duplicate merged away only counts for its opt-out, not for being archived', () => {
-  const a = lead({ email: 'merged1@example.com' }); lead({ email: 'merged1@example.com', status: 'archived', merged_into: a })
-  assert.ok(enrollInDrip(drip(1), a))
-  const b = lead({ email: 'merged2@example.com' }); lead({ email: 'merged2@example.com', status: 'archived', merged_into: b, hub_email_unsubscribed: 1 })
-  assert.match(dripBlockReason(drip(1), b).reason, /opted out/)
-  assert.match(dripBlockReason(drip(1), lead({ merged_into: a })).reason, /merged/)
+// The Hub's real merge, not a hand-made row: it archives the duplicate and moves only some tables.
+const app = express(); app.use(express.json()); app.use('/c', (await import('../server/routes/clients.js')).default)
+const srv = app.listen(0, '127.0.0.1'); await new Promise(r => srv.once('listening', r)); srv.unref()
+const merge = async (keep, dup) => {
+  const x = await fetch(`http://127.0.0.1:${srv.address().port}/c/merge`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ primary_id: keep, duplicate_ids: [dup] }) })
+  assert.equal(x.status, 200); assert.equal(db.get('SELECT merged_into FROM clients WHERE id=?', [dup]).merged_into, keep)
+}
+const tx = s => db.run('INSERT INTO transactions (property_address, property_status) VALUES (?,?)', [`${++n} X St`, s]).lastInsertRowid
+const ON_DUP = {
+  'nothing wrong': [{}, () => {}, null],
+  'junk before the merge, the kept record is fine': [{ status: 'junk' }, () => {}, null],
+  'unsubscribed': [{ hub_email_unsubscribed: 1 }, () => {}, /opted out/],
+  'Do Not Contact before the merge': [{ status: 'donotcontact' }, () => {}, /donotcontact/],
+  'Not in Market before the merge': [{ status: 'not_in_market' }, () => {}, /not_in_market/],
+  'listed on the MLS': [{ mls_status: 'Active' }, () => {}, /MLS/],
+  'not interested by text': [{}, c => db.run("INSERT INTO cx_campaign (client_id, response_class) VALUES (?, 'NOT_INTERESTED')", [c]), /not interested/],
+  'a listing with us': [{}, c => db.run("INSERT INTO listings (property_address, stage, client_id) VALUES ('5 L St','active',?)", [c]), /listing/],
+  'a pre-listing with us': [{}, c => db.run("INSERT INTO pre_listings (property_address, status, client_id) VALUES ('6 P St','New',?)", [c]), /pre-listing/],
+  'a co-seller under contract': [{}, c => db.run("INSERT INTO transaction_people (transaction_id, client_id, name, role) VALUES (?,?,'T','co-seller')", [tx('Under Contract'), c]), /transaction/],
+}
+for (const [name, [f, setup, want]] of Object.entries(ON_DUP)) {
+  test(`strict: after a real merge, the duplicate had: ${name}`, async () => {
+    const email = `m${++n}@example.com`, keep = lead({ email }), dup = lead({ email, ...f }); setup(dup)
+    await merge(keep, dup)
+    const why = dripBlockReason(drip(1), keep)?.reason
+    if (want) assert.match(why, want); else assert.equal(why, undefined)
+  })
+}
+test('strict: a duplicate with a different email that unsubscribed also counts once merged', async () => {
+  const keep = lead(), dup = lead({ hub_email_unsubscribed: 1 }); await merge(keep, dup)
+  assert.match(dripBlockReason(drip(1), keep).reason, /opted out/)
+  const k2 = lead(), d2 = lead({ email_status: 'WrongAddress' }); await merge(k2, d2)
+  assert.equal(dripBlockReason(drip(1), k2), null, 'a different address that bounced says nothing about this one')
+  assert.match(dripBlockReason(drip(1), dup).reason, /merged|archived/)
 })
 
 test('strict: a co-seller, a pre-listing and a listing matched by email all stop it; an expired deal does not', () => {
   const d = drip(1), co = lead(), pre = lead(), mail = lead({ email: 'owner@example.com' }), old = lead()
-  const tx = s => db.run('INSERT INTO transactions (property_address, property_status) VALUES (?,?)', ['9 X St', s]).lastInsertRowid
   db.run("INSERT INTO transaction_people (transaction_id, client_id, name, role) VALUES (?,?,'T','co-seller')", [tx('Under Contract'), co])
   db.run("INSERT INTO transaction_people (transaction_id, client_id, name, role) VALUES (?,?,'T','seller')", [tx('Expired'), old])
   db.run("INSERT INTO pre_listings (property_address, status, client_id) VALUES ('2 P St','New',?)", [pre])
@@ -192,6 +224,7 @@ test('strict: refusals on the Off Market texts and to the AI count, and so do pl
 test('strict: a guide they got yesterday still leaves 30 days before the next email', async () => {
   const d = drip(1, [G7, G14]), c = lead({ email: 'spaced@example.com' }); enrollInDrip(d, c)
   db.run("INSERT INTO email_log (client_id,to_email,template,status,attachments,has_attachment,sent_at) VALUES (999999,'Spaced@Example.com','manual','sent',?,1,'2027-02-09 16:00:00')", [JSON.stringify([{ filename: G7.split('/').pop() }])])
+  assert.equal((await due(d, c)).current_step, 1); assert.equal(sent.length, 0)
   const e = await due(d, c), days = (Date.parse(e.next_run_at) - Date.now()) / 86400000
   assert.equal(sent.length, 0); assert.equal(e.current_step, 1); assert.ok(days > 28 && days < 30, `next in ${days} days`)
 })
@@ -199,7 +232,7 @@ test('strict: a guide they got yesterday still leaves 30 days before the next em
 test('strict: someone paused on another campaign is not added too', () => {
   const other = drip(0), c = lead(); const id = enrollInDrip(other, c)
   db.run("UPDATE drip_enrollments SET status='paused' WHERE id=?", [id])
-  assert.match(dripBlockReason(drip(1), c).reason, /already in an active drip/)
+  assert.match(dripBlockReason(drip(1), c).reason, /already on D/)
   assert.equal(dripBlockReason(drip(0), c), null, 'other campaigns keep their own rule')
 })
 
@@ -211,11 +244,50 @@ test('strict: it steps aside for FSBO Education when they become an FSBO, and on
   assert.equal((await due(d, c)).status, 'removed'); assert.equal(enr(fsbo, c).status, 'active')
 })
 
-test('strict: three failed tries, then it pauses instead of retrying for good', async () => {
+test('strict: an error that cannot fix itself pauses that person and alerts; an outage just retries', async () => {
   const d = drip(1, ['fsbo-education/99 - Missing.pdf', G7]), c = lead(); enrollInDrip(d, c)
-  for (const st of ['active', 'active', 'paused']) assert.equal((await due(d, c)).status, st)
-  assert.equal(sent.length, 0); assert.match(enr(d, c).last_error, /try 3.*not found/)
+  assert.equal((await due(d, c)).status, 'paused'); assert.match(enr(d, c).last_error, /not found/)
   assert.ok(db.get("SELECT id FROM notifications WHERE type='drip_failed' AND client_id=?", [c]))
+  const d2 = drip(1), a = lead(), bad = lead(); enrollInDrip(d2, a); enrollInDrip(d2, bad)
+  try {
+    for (const s of [503, 503, 503, 503, 429, 401]) { sgStatus = s; assert.equal((await due(d2, a)).status, 'active', `still trying after ${s}`) }
+    sgStatus = 400; assert.equal((await due(d2, bad)).status, 'paused')
+  } finally { sgStatus = 202 }
+  const e = await due(d2, a); assert.equal(sent.length, 1); assert.equal(e.current_step, 1)
+})
+
+test('strict: a later guide sent early also keeps the 30 days', async () => {
+  const d = drip(1, [G14, G7, 'fsbo-education/16 - What Is Your Home Really Worth.pdf']), c = lead(); enrollInDrip(d, c)
+  db.run("UPDATE drip_enrollments SET current_step=1 WHERE client_id=?", [c])
+  db.run("INSERT INTO email_log (client_id,to_email,template,status,attachments,has_attachment,sent_at) VALUES (?,'x@example.com','manual','sent',?,1,'2027-02-09 16:00:00')", [c, JSON.stringify([{ filename: '16 - What Is Your Home Really Worth.pdf' }])])
+  const e = await due(d, c), days = (Date.parse(e.next_run_at) - Date.now()) / 86400000
+  assert.equal(sent.length, 0); assert.equal(e.current_step, 1); assert.ok(days > 28 && days < 30, `next in ${days} days`)
+})
+
+test('strict: the normal monthly email is not held back by the one before it', async () => {
+  const d = drip(1), c = lead(); enrollInDrip(d, c)
+  db.run("UPDATE drip_enrollments SET current_step=1 WHERE client_id=?", [c])
+  db.run("INSERT INTO email_log (client_id,to_email,template,status,attachments,has_attachment,sent_at) VALUES (?,'x@example.com','drip_1','sent',?,1,'2027-01-11 22:59:00')", [c, JSON.stringify([{ filename: G14.split('/').pop() }])])
+  await due(d, c); assert.equal(sent.length, 1)
+})
+
+test('strict: never sends while any record of theirs is on another campaign', async () => {
+  const d = drip(1), other = drip(0), c = lead({ email: 'two@example.com' }), twin = lead({ email: 'two@example.com' })
+  enrollInDrip(d, c); assert.ok(enrollInDrip(other, twin))
+  const e = await due(d, c); assert.equal(sent.length, 0); assert.equal(e.status, 'removed'); assert.match(e.last_error, /already on/)
+})
+
+test('strict: a pre-listing marked Listed counts until a deal at that address ends', () => {
+  const d = drip(1), c = lead()
+  db.run("INSERT INTO pre_listings (property_address, status, client_id) VALUES ('77 Oak St','Listed',?)", [c])
+  assert.match(dripBlockReason(d, c).reason, /pre-listing/)
+  db.run("INSERT INTO transactions (property_address, property_status) VALUES ('77 oak st ','Closed')")
+  assert.equal(dripBlockReason(d, c), null)
+})
+
+test('the other-record lookup is indexed, so adding many people does not freeze the Hub', () => {
+  const plan = db.all("EXPLAIN QUERY PLAN SELECT id FROM clients WHERE lower(trim(email)) = 'a' UNION SELECT id FROM clients WHERE merged_into = 1").map(r => r.detail).join(' | ')
+  assert.match(plan, /idx_clients_email_key/); assert.match(plan, /idx_clients_merged_into/)
 })
 
 test('every other campaign is unchanged: opt-outs and statuses do not stop it', async () => {
