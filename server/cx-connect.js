@@ -18,6 +18,7 @@
 // 9AM-4PM Central proactive window as the FSBO sequence. Master switch is OFF until
 // cx_campaign_enabled='1' (prevents an accidental mass-text on deploy).
 import db from './database.js'
+import { NOT_CAMPAIGN_EMAIL_SQL } from './lead-sequences.js'
 import { rule } from './rules.js'
 import { automationTasksEnabled } from './automation-tasks.js'
 
@@ -312,7 +313,7 @@ export async function evaluateEligibility(client, { atEnroll = false, manual = f
   // automation must respect human activity, never talk over it).
   const manualTouch = db.get(`SELECT occurred_at FROM communications WHERE client_id=? AND direction='outgoing'
     AND (sent_by_type IS NULL OR sent_by_type NOT IN ('ai','fsbo_ai','automation','system','cx_connect','drip'))
-    AND occurred_at >= ? ORDER BY occurred_at DESC LIMIT 1`, [client.id, new Date(Date.now() - 3 * DAY).toISOString()])
+    AND ${NOT_CAMPAIGN_EMAIL_SQL} AND occurred_at >= ? ORDER BY occurred_at DESC LIMIT 1`, [client.id, new Date(Date.now() - 3 * DAY).toISOString()])
   if (manualTouch) return { ok: false, terminal: false, code: 'RECENT_MANUAL_CONTACT', detail: `manual outreach ${manualTouch.occurred_at}` }
 
   // Central collision/compliance gate (STOP, opt-out, quiet hours, dedup, live AI

@@ -732,6 +732,8 @@ export async function initDb() {
       automation_id INTEGER
     )
   `)
+  // When a person resumed a paused enrollment: the reply that paused it must not pause it again.
+  try { db.run('ALTER TABLE drip_enrollments ADD COLUMN resumed_at TEXT') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_drip_due ON drip_enrollments(status, next_run_at)') } catch {}
   try { db.run('CREATE INDEX IF NOT EXISTS idx_drip_client ON drip_enrollments(drip_id, client_id)') } catch {}
   // AI Suggested Follow-Up — one cached recommendation + FUB dossier per client

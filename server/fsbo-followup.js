@@ -29,6 +29,7 @@
 //
 // Master switch: fsbo_followup_enabled (OFF by default — ships off).
 import db from './database.js'
+import { NOT_CAMPAIGN_EMAIL_SQL } from './lead-sequences.js'
 import { rule } from './rules.js'
 import { automationTasksEnabled } from './automation-tasks.js'
 
@@ -352,7 +353,7 @@ export async function evaluateFsboCampaignEligibility(clientId) {
 
   // Recent human contact defers (never talk over a human).
   const lastHuman = db.get(`SELECT MAX(occurred_at) m FROM communications WHERE client_id=? AND (
-      (direction='outgoing' AND channel IN ('text','email') AND (sent_by_type='human' OR sent_by_type IS NULL))
+      (direction='outgoing' AND channel IN ('text','email') AND (sent_by_type='human' OR sent_by_type IS NULL) AND ${NOT_CAMPAIGN_EMAIL_SQL})
       OR (channel='call' AND COALESCE(duration_sec,0) >= 45))`, [cid])?.m
   if (lastHuman && daysSince(lastHuman) < 1) return out('deferred', 'RECENT_HUMAN_ACTIVITY', 'a team member contacted this lead in the last 24h', { retry_after: new Date(new Date(lastHuman).getTime() + DAY).toISOString() })
   const schedText = db.get("SELECT send_at FROM scheduled_texts WHERE client_id=? AND status='scheduled' LIMIT 1", [cid])

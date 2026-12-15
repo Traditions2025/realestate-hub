@@ -22,6 +22,7 @@
 // cadence and the classifications - the four things §28 says a campaign should own so a
 // FSBO ACTIVE campaign can later run on the same code with a different library.
 import db from './database.js'
+import { NOT_CAMPAIGN_EMAIL_SQL } from './lead-sequences.js'
 import { rule } from './rules.js'
 import { inProactiveWindow, nextValidSlot } from './fsbo-followup.js'
 
@@ -425,7 +426,7 @@ export async function evaluateEligibility(client, { atEnroll = false, manual = f
   // own sends are excluded, or it would permanently defer itself.
   const manualTouch = db.get(`SELECT occurred_at FROM communications WHERE client_id=? AND direction='outgoing'
     AND (sent_by_type IS NULL OR sent_by_type NOT IN ('ai','fsbo_ai','automation','system','cx_connect','drip','fsbo_offmarket'))
-    AND occurred_at >= ? ORDER BY occurred_at DESC LIMIT 1`, [client.id, new Date(Date.now() - 3 * DAY).toISOString()])
+    AND ${NOT_CAMPAIGN_EMAIL_SQL} AND occurred_at >= ? ORDER BY occurred_at DESC LIMIT 1`, [client.id, new Date(Date.now() - 3 * DAY).toISOString()])
   if (manualTouch) return { ok: false, terminal: false, code: 'RECENT_MANUAL_CONTACT', detail: `manual outreach ${manualTouch.occurred_at}` }
 
   // §17. An inbound message in the last 24h means a live conversation; stay out of it.
@@ -791,7 +792,7 @@ export function board() {
       const lastMsg = db.get("SELECT body, created_at FROM fsbo_om_log WHERE client_id=? AND event='sent' ORDER BY id DESC LIMIT 1", [r.client_id])
       const manual = db.get(`SELECT occurred_at FROM communications WHERE client_id=? AND direction='outgoing'
           AND (sent_by_type IS NULL OR sent_by_type NOT IN ('ai','fsbo_ai','automation','system','cx_connect','drip','fsbo_offmarket'))
-          ORDER BY occurred_at DESC LIMIT 1`, [r.client_id])
+          AND ${NOT_CAMPAIGN_EMAIL_SQL} ORDER BY occurred_at DESC LIMIT 1`, [r.client_id])
       return {
         client_id: r.client_id,
         name: `${r.first_name || ''} ${r.last_name || ''}`.trim(),

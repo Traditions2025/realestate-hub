@@ -185,8 +185,16 @@ async function advanceDrip(enr) {
   // emails is to get a reply — and once they reply, a HUMAN owns the conversation.
   // Any inbound text or email since enrollment pauses the drip before this send, with
   // a follow-up task + notification so the reply never sits unanswered.
+  //
+  // pause_on_reply = 2 counts EMAIL replies only (FSBO Education, John 2026-12-15): its leads are
+  // also on the texting plan, and a text reply belongs to that plan. A STOP text still ends
+  // everything, because it moves the lead to Junk (applyOptOut).
   if (drip.pause_on_reply) {
-    const reply = db.get("SELECT id, channel, occurred_at, preview FROM communications WHERE client_id=? AND direction='incoming' AND channel IN ('text','email') AND occurred_at > ? ORDER BY occurred_at ASC LIMIT 1", [enr.client_id, enr.entered_at])
+    // Replies since they joined, or since a person resumed them. SQLite writes entered_at with a
+    // space and occurred_at has a "T", so without the replace a reply from earlier that day counts.
+    const since = [enr.entered_at, enr.resumed_at].map(t => String(t || '').replace(' ', 'T')).sort().pop()
+    const channels = Number(drip.pause_on_reply) === 2 ? "'email'" : "'text','email'"
+    const reply = db.get(`SELECT id, channel, occurred_at, preview FROM communications WHERE client_id=? AND direction='incoming' AND channel IN (${channels}) AND replace(occurred_at,' ','T') > ? ORDER BY occurred_at ASC LIMIT 1`, [enr.client_id, since])
     if (reply) {
       db.run("UPDATE drip_enrollments SET status='paused', next_run_at=NULL WHERE id=?", [enr.id])
       const name = `${client.first_name || ''} ${client.last_name || ''}`.trim() || 'Lead'
@@ -200,7 +208,7 @@ async function advanceDrip(enr) {
           }
         }
       } catch {}
-      try { const { notify } = await import('../notifications.js'); notify({ type: 'drip_reply', title: `Drip paused (replied): ${name}`, body: `${drip.name} — take over the conversation`, link: `/clients/${enr.client_id}`, client_id: enr.client_id, dedupKey: `dripreply_${enr.id}` }) } catch {}
+      try { const { notify } = await import('../notifications.js'); notify({ type: 'drip_reply', title: `Drip paused (replied): ${name}`, body: `${drip.name} — take over the conversation`, link: `/clients/${enr.client_id}`, client_id: enr.client_id, dedupKey: `dripreply_${enr.id}_${reply.id}` }) } catch {}
       db.run('INSERT INTO activity_log (action, entity_type, entity_id, details) VALUES (?,?,?,?)',
         ['drip_paused', 'client', enr.client_id, `${drip.name} paused — lead replied via ${reply.channel} on ${reply.occurred_at.slice(0, 10)}`])
       return
@@ -431,10 +439,12 @@ router.get('/:id', (req, res) => {
   d.steps = parse(d.steps, []); d.stats = dripStats(d.id)
   res.json(d)
 })
+// 0 = a reply does not pause it, 1 = any text or email reply does, 2 = only an email reply does
+const replyMode = (v) => (Number(v) === 2 ? 2 : (v ? 1 : 0))
 router.post('/', (req, res) => {
   const b = req.body || {}
   const r = db.run('INSERT INTO drip_campaigns (name, description, steps, pause_on_reply, all_emails, strict_checks) VALUES (?,?,?,?,?,?)',
-    [b.name || 'Untitled drip', b.description || null, JSON.stringify(b.steps || []), b.pause_on_reply ? 1 : 0, b.all_emails ? 1 : 0, b.strict_checks ? 1 : 0])
+    [b.name || 'Untitled drip', b.description || null, JSON.stringify(b.steps || []), replyMode(b.pause_on_reply), b.all_emails ? 1 : 0, b.strict_checks ? 1 : 0])
   res.status(201).json({ id: r.lastInsertRowid })
 })
 router.put('/:id', (req, res) => {
@@ -443,7 +453,7 @@ router.put('/:id', (req, res) => {
   if (!cur) return res.status(404).json({ error: 'Drip not found' })
   db.run("UPDATE drip_campaigns SET name=?, description=?, steps=?, pause_on_reply=?, strict_checks=?, all_emails=?, updated_at=datetime('now') WHERE id=?",
     [b.name ?? cur.name, b.description ?? cur.description, JSON.stringify(b.steps ?? parse(cur.steps, [])),
-     b.pause_on_reply === undefined ? (cur.pause_on_reply || 0) : (b.pause_on_reply ? 1 : 0),
+     b.pause_on_reply === undefined ? (cur.pause_on_reply || 0) : replyMode(b.pause_on_reply),
      b.strict_checks === undefined ? (cur.strict_checks || 0) : (b.strict_checks ? 1 : 0),
      b.all_emails === undefined ? (cur.all_emails || 0) : (b.all_emails ? 1 : 0), Number(req.params.id)])
   res.json({ success: true })
@@ -497,7 +507,7 @@ router.post('/enrollments/:eid/resume', (req, res) => {
     const step = parse(d?.steps, [])[e.current_step] || { send_time: '09:00' }
     next = nextSendIso(Date.now(), { ...step, delay_days: 0 })
   }
-  db.run("UPDATE drip_enrollments SET status='active', next_run_at=? WHERE id=?", [next, e.id])
+  db.run("UPDATE drip_enrollments SET status='active', next_run_at=?, resumed_at=? WHERE id=?", [next, nowIso(), e.id])
   res.json({ success: true, status: 'active', next_run_at: next })
 })
 // Delay the next email either by a preset { days } OR to an exact { until: 'YYYY-MM-DD' }.

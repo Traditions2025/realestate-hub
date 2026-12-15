@@ -9,6 +9,13 @@ const nowIso = () => new Date().toISOString()
 
 // Statuses that mean "stop contacting this lead". Moving a lead into any of
 // these removes it from all active drips + automations so nothing else fires.
+// A campaign email is not a person talking to the lead. sendSequenceEmail files every drip email in
+// communications with external_id 'drip_<campaign>_...' and no sent_by_type, so the texting plans
+// read it as manual outreach and pushed the next text back up to 3 days (Misti Pearson, 2026-12-15).
+// John: "it should work both plans as normal and do not delay text". AND this onto a query that
+// looks for human contact. Emails a person writes keep holding the texts back, as before.
+export const NOT_CAMPAIGN_EMAIL_SQL = "NOT (channel='email' AND COALESCE(external_id,'') LIKE 'drip!_%' ESCAPE '!')"
+
 export const STOP_STATUSES = new Set(['junk', 'donotcontact'])
 
 export function isStopStatus(status) {
