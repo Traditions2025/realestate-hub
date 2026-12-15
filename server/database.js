@@ -683,6 +683,8 @@ export async function initDb() {
   // Send every step to all of a lead's emails (main + alt_emails), for couple profiles
   // (John, 2026-12-08). Off unless turned on per campaign.
   try { db.run('ALTER TABLE drip_campaigns ADD COLUMN all_emails INTEGER DEFAULT 0') } catch {}
+  // Never email opt-outs, and re-check the person before every send (server/strict-campaign.js).
+  try { db.run('ALTER TABLE drip_campaigns ADD COLUMN strict_checks INTEGER DEFAULT 0') } catch {}
   // A campaign that SITS ALONGSIDE the others instead of competing with them. The default
   // is still one drip per lead; this is the documented exception, and it belongs to the
   // CAMPAIGN rather than to whoever happens to be enrolling.
@@ -2160,6 +2162,8 @@ export async function initDb() {
   // Dashboard "sent via Hub / send failures" counts read this instead of the whole email log
   // (~380 ms each on the backup copy). Release 1.4.
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_status ON email_log(status)') } catch {}
+  // "Which guides has this person already had?" (server/strict-campaign.js) reads only these rows.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_attach ON email_log(client_id) WHERE has_attachment = 1') } catch {}
   for (const [name, type] of [
     ['last_email_opened_at', 'TEXT'], ['last_email_clicked_at', 'TEXT'],
     ['email_open_count', 'INTEGER DEFAULT 0'], ['email_click_count', 'INTEGER DEFAULT 0'],

@@ -6,6 +6,7 @@ import { bumpPastNoEmailDays, isNoEmailDay } from '../holidays.js'
 import { emailCapBlock, emailCapState, weeklyEmailCap, dailyEmailCap } from '../email-cap.js'
 import { isStopStatus } from '../lead-sequences.js'
 import { automationTasksEnabled } from '../automation-tasks.js'
+import { strictCampaignBlock, sameEmailEnrolled, guidesAlreadySent } from '../strict-campaign.js'
 
 const router = Router()
 const parse = (s, d) => { try { return s ? JSON.parse(s) : d } catch { return d } }
@@ -95,6 +96,11 @@ export function dripBlockReason(dripId, clientId, opts = {}) {
       'wrong address': `email ${cli.email} is marked a wrong address (it bounced) — put a good address on the record and this clears itself`,
     }[mail] || mail
     return { reason: say }
+  }
+  if (cli && drip.strict_checks) {
+    const full = db.get('SELECT * FROM clients WHERE id = ?', [Number(clientId)])
+    const strict = strictCampaignBlock(full) || sameEmailEnrolled(full)
+    if (strict) return { reason: strict }
   }
   // One drip per lead by default: never stack a second active campaign on a contact.
   // Already active in THIS drip -> treat as enrolled (no-op).
@@ -195,6 +201,26 @@ async function advanceDrip(enr) {
       db.run('INSERT INTO activity_log (action, entity_type, entity_id, details) VALUES (?,?,?,?)',
         ['drip_paused', 'client', enr.client_id, `${drip.name} paused — lead replied via ${reply.channel} on ${reply.occurred_at.slice(0, 10)}`])
       return
+    }
+  }
+
+  // STRICT campaign: look at the person again before every email (strict-campaign.js). After
+  // the reply check, so somebody who wrote to us is still handed to a person with an alert.
+  if (drip.strict_checks) {
+    const why = strictCampaignBlock(client) || emailHardBlock(client)
+    if (why) {
+      db.run("UPDATE drip_enrollments SET status='removed', completed_at=?, next_run_at=NULL, last_error=? WHERE id=?", [nowIso(), why, enr.id])
+      db.run('INSERT INTO activity_log (action, entity_type, entity_id, details) VALUES (?,?,?,?)',
+        ['drip_removed', 'client', enr.client_id, `${drip.name} stopped before email ${idx + 1}: ${why}`])
+      return
+    }
+    // They already have this guide from another campaign: move on to the next one, no email.
+    if (guidesAlreadySent(client, step)) {
+      db.run('INSERT INTO activity_log (action, entity_type, entity_id, details) VALUES (?,?,?,?)',
+        ['drip_skipped', 'client', enr.client_id, `${drip.name} email ${idx + 1} skipped: they already have this guide`])
+      const rest = steps[idx + 1]
+      if (!rest) return db.run("UPDATE drip_enrollments SET status='completed', current_step=?, completed_at=?, next_run_at=NULL WHERE id=?", [idx + 1, nowIso(), enr.id])
+      return db.run('UPDATE drip_enrollments SET current_step=?, next_run_at=? WHERE id=?', [idx + 1, nextSendIso(Date.now(), { ...rest, delay_days: 0 }), enr.id])
     }
   }
 
@@ -388,18 +414,19 @@ router.get('/:id', (req, res) => {
 })
 router.post('/', (req, res) => {
   const b = req.body || {}
-  const r = db.run('INSERT INTO drip_campaigns (name, description, steps, pause_on_reply, all_emails) VALUES (?,?,?,?,?)',
-    [b.name || 'Untitled drip', b.description || null, JSON.stringify(b.steps || []), b.pause_on_reply ? 1 : 0, b.all_emails ? 1 : 0])
+  const r = db.run('INSERT INTO drip_campaigns (name, description, steps, pause_on_reply, all_emails, strict_checks) VALUES (?,?,?,?,?,?)',
+    [b.name || 'Untitled drip', b.description || null, JSON.stringify(b.steps || []), b.pause_on_reply ? 1 : 0, b.all_emails ? 1 : 0, b.strict_checks ? 1 : 0])
   res.status(201).json({ id: r.lastInsertRowid })
 })
 router.put('/:id', (req, res) => {
   const b = req.body || {}
   const cur = db.get('SELECT * FROM drip_campaigns WHERE id=?', [Number(req.params.id)])
   if (!cur) return res.status(404).json({ error: 'Drip not found' })
-  db.run("UPDATE drip_campaigns SET name=?, description=?, steps=?, pause_on_reply=?, all_emails=?, updated_at=datetime('now') WHERE id=?",
+  db.run("UPDATE drip_campaigns SET name=?, description=?, steps=?, pause_on_reply=?, all_emails=?, strict_checks=?, updated_at=datetime('now') WHERE id=?",
     [b.name ?? cur.name, b.description ?? cur.description, JSON.stringify(b.steps ?? parse(cur.steps, [])),
      b.pause_on_reply === undefined ? (cur.pause_on_reply || 0) : (b.pause_on_reply ? 1 : 0),
-     b.all_emails === undefined ? (cur.all_emails || 0) : (b.all_emails ? 1 : 0), Number(req.params.id)])
+     b.all_emails === undefined ? (cur.all_emails || 0) : (b.all_emails ? 1 : 0),
+     b.strict_checks === undefined ? (cur.strict_checks || 0) : (b.strict_checks ? 1 : 0), Number(req.params.id)])
   res.json({ success: true })
 })
 router.delete('/:id', (req, res) => {
