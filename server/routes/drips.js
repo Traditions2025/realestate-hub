@@ -6,7 +6,7 @@ import { bumpPastNoEmailDays, isNoEmailDay } from '../holidays.js'
 import { emailCapBlock, emailCapState, weeklyEmailCap, dailyEmailCap } from '../email-cap.js'
 import { isStopStatus } from '../lead-sequences.js'
 import { automationTasksEnabled } from '../automation-tasks.js'
-import { strictCampaignBlock, onAnotherCampaign, guidesReceived, stepGuides, isPermanentSendError } from '../strict-campaign.js'
+import { strictCampaignBlock, strictGivesWay, onAnotherCampaign, guidesReceived, stepGuides, isPermanentSendError } from '../strict-campaign.js'
 
 const router = Router()
 const parse = (s, d) => { try { return s ? JSON.parse(s) : d } catch { return d } }
@@ -130,7 +130,7 @@ export function dripBlockReason(dripId, clientId, opts = {}) {
     const others = db.all(`SELECT e.drip_id, d.name, d.strict_checks FROM drip_enrollments e
       JOIN drip_campaigns d ON d.id = e.drip_id
       WHERE e.client_id = ? AND e.status = 'active' AND COALESCE(d.allow_concurrent, 0) = 0`, [clientId])
-    const activeOther = others.find(o => !o.strict_checks || !strictCampaignBlock(db.get('SELECT * FROM clients WHERE id = ?', [Number(clientId)])))
+    const activeOther = others.find(o => !o.strict_checks || !strictGivesWay(db.get('SELECT * FROM clients WHERE id = ?', [Number(clientId)])))
     if (activeOther) {
       return { reason: `already in an active drip${activeOther.name ? ` (${activeOther.name})` : ''} — one drip per lead` }
     }
@@ -277,7 +277,7 @@ async function advanceDrip(enr) {
   // Checked here, at send time, so it covers every enrollment that already exists
   // instead of only the ones created from now on. The capped send waits; the emails
   // that already went keep their place. See server/email-cap.js for what counts.
-  const cap = emailCapBlock(enr.client_id, `drip_${enr.drip_id}`)
+  const cap = emailCapBlock(enr.client_id, `drip_${enr.drip_id}`, { sameInbox: !!drip.strict_checks })
   if (cap) {
     // Resume the moment the window clears rather than re-checking daily for a week, then
     // snap that instant onto this step's own send window. nextSendIso already moves off

@@ -112,11 +112,19 @@ export function recentLeadEmails(clientId, { sinceMs = Date.now() - WEEK_MS } = 
  * moment the cap-th newest email ages out — send at T and the only emails still inside
  * the window are those after T-7d, so T = (the cap-th newest).sent_at + 7 days.
  */
-export function emailCapState(clientId, { now = Date.now() } = {}) {
+export function emailCapState(clientId, { now = Date.now(), sameInbox = false } = {}) {
   const weekly = weeklyEmailCap()
   const daily = dailyEmailCap()
-  const client = (() => { try { return db.get('SELECT id, status, tags FROM clients WHERE id=?', [Number(clientId)]) } catch { return null } })()
-  const past = isPastClient(client)
+  const client = (() => { try { return db.get('SELECT id, status, tags, email FROM clients WHERE id=?', [Number(clientId)]) } catch { return null } })()
+  // One inbox is one person: on a STRICT campaign (sameInbox), a past client whose Closed record
+  // is a duplicate still gets the past-client cap when the email goes out through their other
+  // record (2026-12-17). Strict only, so no other campaign's pacing changes.
+  const addr = String(client?.email || '').trim().toLowerCase()
+  const past = isPastClient(client) || (sameInbox && !!addr && (() => {
+    try {
+      return db.all('SELECT status, tags FROM clients WHERE lower(trim(email)) = ? AND id != ?', [addr, client.id]).some(isPastClient)
+    } catch { return false }
+  })())
   const pcCap = pastClientCap()
 
   // A past client's window is the longer of the two, so one query serves both counts.
@@ -159,9 +167,9 @@ export function emailCapState(clientId, { now = Date.now() } = {}) {
 }
 
 /** Convenience for a send path: null to go ahead, or the state when it must wait. */
-export function emailCapBlock(clientId, tag) {
+export function emailCapBlock(clientId, tag, { sameInbox = false } = {}) {
   if (isExemptTag(tag)) return null
-  const s = emailCapState(clientId)
+  const s = emailCapState(clientId, { sameInbox })
   return s.capped ? s : null
 }
 

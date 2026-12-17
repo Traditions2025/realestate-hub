@@ -12,7 +12,10 @@ import { isMarketingBlocked } from './email-optout.js'
 import { isStopStatus } from './lead-sequences.js'
 
 const NO_EMAIL_TAG = /do[ _]not[ _]contact|^no_marketing$|^(opted[- ]?out|optout|unsubscribed|opted out - emails|ai: dnc|ai: not interested)$/i
-const PERSONAL = new Set(['active', 'prime', 'pending', 'closed'])
+// Prime and Closed were here until 2026-12-17. John: "we can apply to prime and closed as well
+// because it's a long term follow up ... it's good if they can see us in their inbox". A Closed
+// lead is a past client, so email-cap.js still holds them to the past-client cap at send time.
+const PERSONAL = new Set(['active', 'pending'])
 const PARKED = new Set(['not_in_market', 'archived', 'trash'])
 const SAID_NO = { SOLD: 'told us it sold', LISTED_WITH_AGENT: 'told us they have an agent', NOT_INTERESTED: 'told us they are not interested' }
 
@@ -83,6 +86,18 @@ export function strictCampaignBlock(client) {
     if (why) return `${why} (on their other record, lead #${twin.id})`
   }
   return null
+}
+
+/**
+ * True when a strict campaign should make way for another campaign this person is being added to.
+ * Prime and Closed may now be ON a strict campaign (2026-12-17), but they still give way exactly as
+ * before, so no other campaign enrolls differently: someone who closes with us moves to the
+ * past-client track, and the strict campaign's next check removes itself (onAnotherCampaign).
+ */
+export function strictGivesWay(client) {
+  if (!client) return false
+  const was = (c) => ['prime', 'closed'].includes(String(c.status || '').trim().toLowerCase())
+  return was(client) || !!strictCampaignBlock(client) || otherRecords(client).some(t => !t.merged_into && was(t))
 }
 
 /**

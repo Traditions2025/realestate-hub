@@ -54,9 +54,7 @@ const STOPS = {
   'not in market': { status: 'not_in_market' },
   'archived': { status: 'archived' },
   'active client': { status: 'active' },
-  'prime client': { status: 'prime' },
   'pending client': { status: 'pending' },
-  'past client': { status: 'closed' },
   'listed with another agent': { mls_status: 'Active' },
   'sold on MLS': { mls_status: 'Sold' },
   'now an FSBO': { fsbo_status: 'Available' },
@@ -73,6 +71,69 @@ for (const [name, f] of Object.entries(STOPS)) {
     assert.ok(db.get("SELECT id FROM activity_log WHERE action='drip_removed' AND entity_id=?", [c]), 'reason and date are on the record')
   })
 }
+
+// John 2026-12-17: Prime and Closed get the campaign too (long-term follow-up).
+for (const status of ['prime', 'closed']) {
+  test(`strict: a ${status} lead can be added and gets the email`, async () => {
+    const d = drip(1), c = lead({ status })
+    assert.equal(dripBlockReason(d, c), null)
+    assert.ok(enrollInDrip(d, c))
+    const e = await due(d, c)
+    assert.equal(sent.length, 1); assert.equal(e.status, 'active'); assert.equal(e.current_step, 1)
+  })
+  test(`strict: becoming ${status} mid-campaign does not pull them out`, async () => {
+    const d = drip(1), c = lead(); enrollInDrip(d, c)
+    db.run('UPDATE clients SET status=? WHERE id=?', [status, c])
+    const e = await due(d, c); assert.equal(sent.length, 1); assert.equal(e.status, 'active')
+  })
+}
+
+test('strict: a closed (past) client still waits for the past-client cap', async () => {
+  const d = drip(1), c = lead({ status: 'closed' }); enrollInDrip(d, c)
+  // another campaign emailed them 5 days ago: past clients get 1 email per 14 days
+  db.run("INSERT INTO email_log (client_id,to_email,template,status,sent_at) VALUES (?,?,'drip_12','sent','2027-02-05T16:00:00.000Z')", [c, 'x@example.com'])
+  const e = await due(d, c)
+  assert.equal(sent.length, 0); assert.equal(e.status, 'active'); assert.equal(e.current_step, 0)
+  assert.ok(e.next_run_at > '2027-02-19', `held past the 14 days, got ${e.next_run_at}`)
+  // a prime lead with the same history is under the normal 2-a-week cap, so it sends
+  const p = lead({ status: 'prime' }); enrollInDrip(d, p)
+  db.run("INSERT INTO email_log (client_id,to_email,template,status,sent_at) VALUES (?,?,'drip_12','sent','2027-02-05T16:00:00.000Z')", [p, 'y@example.com'])
+  await due(d, p); assert.equal(sent.length, 1)
+  assert.match(db.get("SELECT details FROM activity_log WHERE action='drip_deferred' AND entity_id=? ORDER BY id DESC", [c]).details, /past client/)
+})
+
+for (const [name, mk] of Object.entries({
+  'a "Past Client" tag': () => lead({ tags: '["Past Client"]' }),
+  'a Closed duplicate record': () => { const e = `pc${++n}@example.com`; lead({ email: e, status: 'closed' }); return lead({ email: e }) },
+})) {
+  test(`strict: the past-client cap also holds someone with ${name}`, async () => {
+    const d = drip(1), c = mk(); assert.ok(enrollInDrip(d, c))
+    db.run("INSERT INTO email_log (client_id,to_email,template,status,sent_at) VALUES (?,?,'drip_12','sent','2027-02-05T16:00:00.000Z')", [c, 'x@example.com'])
+    const e = await due(d, c); assert.equal(sent.length, 0); assert.ok(e.next_run_at > '2027-02-19')
+  })
+}
+
+test('strict: someone on it who closes with us can still join a past-client campaign, which then wins', async () => {
+  const d = drip(1), c = lead(); enrollInDrip(d, c)
+  db.run("UPDATE clients SET status='closed' WHERE id=?", [c])
+  const pc = drip(0)
+  assert.ok(enrollInDrip(pc, c), 'the past-client campaign is not refused')
+  const e = await due(d, c)
+  assert.equal(sent.length, 0); assert.equal(e.status, 'removed'); assert.match(e.last_error, /already on/)
+})
+
+test('strict: it also gives way when their OTHER record is Prime or Closed, as before', () => {
+  const e = `gw${++n}@example.com`, d = drip(1), c = lead({ email: e }); assert.ok(enrollInDrip(d, c))
+  lead({ email: e, status: 'closed' })
+  assert.ok(enrollInDrip(drip(0), c), 'the other campaign is not refused')
+})
+
+test('every other campaign keeps its pacing: a Closed duplicate does not cap a non-strict drip', async () => {
+  const e = `nc${++n}@example.com`; lead({ email: e, status: 'closed' })
+  const d = drip(0), c = lead({ email: e }); assert.ok(enrollInDrip(d, c))
+  db.run("INSERT INTO email_log (client_id,to_email,template,status,sent_at) VALUES (?,?,'drip_12','sent','2027-02-05T16:00:00.000Z')", [c, 'x@example.com'])
+  await due(d, c); assert.equal(sent.length, 1)
+})
 
 test('strict: a bad address found mid-campaign stops it', async () => {
   const d = drip(1), c = lead(); enrollInDrip(d, c)
