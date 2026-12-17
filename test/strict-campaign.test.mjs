@@ -47,7 +47,6 @@ const STOPS = {
   'unsubscribed from our email': { hub_email_unsubscribed: 1 },
   'Sierra opt-out, reason unclear': { marketing_email_opt_out: 1 },
   'email status OptedOut': { email_status: 'OptedOut' },
-  'imported Do Not Contact tag': { tags: '["Imported Stage: Do Not Contact"]' },
   'Do_Not_Contact tag': { tags: '["Do_Not_Contact"]' },
   'no marketing tag (cold imports)': { tags: '["Realist","NO_MARKETING"]' },
   'Opted Out - Emails tag': { tags: '["Opted Out - Emails"]' },
@@ -71,6 +70,41 @@ for (const [name, f] of Object.entries(STOPS)) {
     assert.ok(db.get("SELECT id FROM activity_log WHERE action='drip_removed' AND entity_id=?", [c]), 'reason and date are on the record')
   })
 }
+
+// John 2026-12-17: "Imported Stage: Do Not Contact" is an old FUB tag that was never updated,
+// so drip emails ignore it. Real opt-outs and a Do Not Contact status still stop it.
+test('strict: the old FUB "Imported Stage: Do Not Contact" tag no longer stops it', async () => {
+  const d = drip(1), c = lead({ tags: '["Imported Stage: Do Not Contact"]' })
+  assert.equal(dripBlockReason(d, c), null)
+  assert.ok(enrollInDrip(d, c))
+  const e = await due(d, c); assert.equal(sent.length, 1); assert.equal(e.status, 'active')
+  const p = lead({ tags: 'Realist, Imported Stage: Do Not Contact' })
+  assert.equal(dripBlockReason(d, p), null)
+})
+test('strict: with that tag, a listing-alert-only opt-out is still emailable', () => {
+  assert.ok(enrollInDrip(drip(1), lead({ marketing_email_opt_out: 1, ealert_opt_out: 1, tags: '["Imported Stage: Do Not Contact"]' })))
+})
+test('strict: with that tag, real opt-outs and a Do Not Contact status still stop it', () => {
+  const d = drip(1), t = '"Imported Stage: Do Not Contact"'
+  assert.match(dripBlockReason(d, lead({ tags: `[${t},"Opted Out - Emails"]` })).reason, /Opted Out - Emails/)
+  assert.match(dripBlockReason(d, lead({ tags: `[${t},"Do_Not_Contact"]` })).reason, /Do_Not_Contact/)
+  assert.match(dripBlockReason(d, lead({ tags: `[${t}]`, marketing_email_opt_out: 1 })).reason, /opted out/)
+  assert.match(dripBlockReason(d, lead({ tags: `[${t}]`, hub_email_unsubscribed: 1 })).reason, /opted out/)
+  assert.ok(dripBlockReason(d, lead({ tags: `[${t}]`, status: 'donotcontact' })).reason)
+})
+test('strict: on their OTHER record, the old tag alone does not stop it, a real opt-out with it still does', () => {
+  const d = drip(1), t = '["Imported Stage: Do Not Contact"]'
+  const a = lead(); const em = db.get('SELECT email FROM clients WHERE id=?', [a]).email
+  lead({ email: em, tags: t })
+  assert.equal(dripBlockReason(d, a), null)
+  const b = lead(); const em2 = db.get('SELECT email FROM clients WHERE id=?', [b]).email
+  lead({ email: em2, tags: t, hub_email_unsubscribed: 1 })
+  assert.match(dripBlockReason(d, b).reason, /opted out/)
+})
+test('the Hub-wide opt-out rule is unchanged outside drips: tag plus alert opt-out still blocked there', async () => {
+  const { isMarketingBlocked } = await import('../server/email-optout.js')
+  assert.equal(isMarketingBlocked({ marketing_email_opt_out: 1, ealert_opt_out: 1, tags: '["Imported Stage: Do Not Contact"]' }), true)
+})
 
 // John 2026-12-17: Prime and Closed get the campaign too (long-term follow-up).
 for (const status of ['prime', 'closed']) {

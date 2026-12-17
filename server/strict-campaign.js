@@ -12,6 +12,11 @@ import { isMarketingBlocked } from './email-optout.js'
 import { isStopStatus } from './lead-sequences.js'
 
 const NO_EMAIL_TAG = /do[ _]not[ _]contact|^no_marketing$|^(opted[- ]?out|optout|unsubscribed|opted out - emails|ai: dnc|ai: not interested)$/i
+// John 2026-12-17: "for our drip emails let's ignore that tag Imported Stage: Do Not Contact ...
+// it's an old tag from FUB so it's not updated". It no longer stops this campaign, and no longer
+// overrides a listing-alert-only opt-out here. A Do Not Contact STATUS and real opt-outs still stop it.
+const OLD_FUB_TAG = /^imported stage: do not contact$/i
+const withoutOldFubTag = (c) => ({ ...c, tags: String(c.tags || '').replace(/Imported Stage: Do Not Contact/gi, '') })
 // Prime and Closed were here until 2026-12-17. John: "we can apply to prime and closed as well
 // because it's a long term follow up ... it's good if they can see us in their inbox". A Closed
 // lead is a past client, so email-cap.js still holds them to the past-client cap at send time.
@@ -49,8 +54,8 @@ function workingWithUs(c) {
 }
 
 function recordBlock(c, status) {
-  if (isMarketingBlocked(c)) return 'opted out of our email'
-  const tag = tagsOf(c).find(t => NO_EMAIL_TAG.test(t.trim()))
+  if (isMarketingBlocked(withoutOldFubTag(c))) return 'opted out of our email'
+  const tag = tagsOf(c).find(t => NO_EMAIL_TAG.test(t.trim()) && !OLD_FUB_TAG.test(t.trim()))
   if (tag) return `tagged "${tag.trim()}"`
   if (isStopStatus(status) || PARKED.has(status)) return `lead status is ${status}`
   if (PERSONAL.has(status)) return `lead status is ${status}, so they get personal communication instead`
