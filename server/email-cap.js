@@ -75,6 +75,18 @@ export function dailyEmailCap() {
 /** True when this send is a transactional reply and so sits outside the cap entirely. */
 export function isExemptTag(tag) { return EXEMPT_TAGS.has(String(tag || '')) }
 
+// Reads only this person's rows, through idx_email_log_client_sent / idx_email_log_to_sent.
+// "+status" keeps SQLite off the status index: nearly every row is 'sent', so with it the cap
+// read the whole email log, bodies included, before every automated email (2026-12-18).
+export const recentEmailsSql = (byAddress) =>
+  `SELECT id, client_id, to_email, template, subject, sent_at, status, delivery_status
+     FROM email_log
+    WHERE sent_at >= ?
+      AND (client_id = ? ${byAddress ? 'OR lower(to_email) = ?' : ''})
+      AND +status = 'sent'
+      AND (delivery_status IS NULL OR delivery_status NOT IN ('bounce','dropped'))
+    ORDER BY sent_at DESC`
+
 /**
  * Every email that reached this lead in the trailing 7 days, newest first.
  *
@@ -92,15 +104,7 @@ export function recentLeadEmails(clientId, { sinceMs = Date.now() - WEEK_MS } = 
   const addr = String(c?.email || '').trim().toLowerCase()
   let rows = []
   try {
-    rows = db.all(
-      `SELECT id, client_id, to_email, template, subject, sent_at, status, delivery_status
-         FROM email_log
-        WHERE sent_at >= ?
-          AND (client_id = ? ${addr ? 'OR lower(to_email) = ?' : ''})
-          AND status = 'sent'
-          AND (delivery_status IS NULL OR delivery_status NOT IN ('bounce','dropped'))
-        ORDER BY sent_at DESC`,
-      addr ? [since, cid, addr] : [since, cid])
+    rows = db.all(recentEmailsSql(!!addr), addr ? [since, cid, addr] : [since, cid])
   } catch { return [] }
   return rows.filter(r => r.client_id != null && !isTestTag(r.template) && !isExemptTag(r.template))
 }

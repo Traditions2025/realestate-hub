@@ -2166,6 +2166,11 @@ export async function initDb() {
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_status ON email_log(status)') } catch {}
   // "Which guides has this person already had?" (server/strict-campaign.js) reads only these rows.
   try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_attach ON email_log(client_id) WHERE has_attachment = 1') } catch {}
+  // The email cap (server/email-cap.js) asks "what did this person get in the last 7 days?"
+  // before every automated email. Without these it read the whole email log, bodies included
+  // (~0.45 s on the live Hub, 2026-12-18), and a busy drip morning froze every page behind it.
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_client_sent ON email_log(client_id, sent_at)') } catch {}
+  try { db.run('CREATE INDEX IF NOT EXISTS idx_email_log_to_sent ON email_log(lower(to_email), sent_at)') } catch {}
   for (const [name, type] of [
     ['last_email_opened_at', 'TEXT'], ['last_email_clicked_at', 'TEXT'],
     ['email_open_count', 'INTEGER DEFAULT 0'], ['email_click_count', 'INTEGER DEFAULT 0'],

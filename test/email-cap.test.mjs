@@ -15,7 +15,7 @@ process.env.DB_DIR = DIR
 const { default: db, initDb } = await import('../server/database.js')
 await initDb()
 const {
-  emailCapState, emailCapBlock, recentLeadEmails, weeklyEmailCap, dailyEmailCap, isExemptTag,
+  emailCapState, emailCapBlock, recentLeadEmails, recentEmailsSql, weeklyEmailCap, dailyEmailCap, isExemptTag,
 } = await import('../server/email-cap.js')
 
 const HOUR = 3600000
@@ -182,4 +182,13 @@ test('recentLeadEmails reports newest first, which next_eligible_at depends on',
   logEmail(cid, { at: Date.now() - 3 * DAY, template: 'drip_20' })
   const r = recentLeadEmails(cid)
   assert.deepEqual(r.map(x => x.template), ['drip_2', 'drip_20', 'drip_5'])
+})
+
+test('the cap reads only this person\'s emails, not the whole email log (Hub froze 2026-12-18)', () => {
+  for (const [byAddr, params, idx] of [[false, ['2026-01-01', 1], /idx_email_log_client_sent/], [true, ['2026-01-01', 1, 'a@b.c'], /idx_email_log_to_sent/]]) {
+    const plan = db.all('EXPLAIN QUERY PLAN ' + recentEmailsSql(byAddr), params).map(r => r.detail).join(' | ')
+    assert.match(plan, /idx_email_log_client_sent/, plan)
+    assert.match(plan, idx, plan)
+    assert.doesNotMatch(plan, /SCAN email_log|idx_email_log_status/, plan)
+  }
 })
