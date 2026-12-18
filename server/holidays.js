@@ -45,6 +45,10 @@ function holidaysForYear(y) {
   s.add(fmt(y, 11, nthWeekday(y, 11, 4, 4) + 1))
   addFixed(s, y, 12, 25)                     // Christmas Day
   if (dow(y + 1, 1, 1) === 6) s.add(fmt(y, 12, 31)) // next New Year observed on Dec 31
+  // Christmas Eve, New Year's Eve and Jan 2: no automated texts either (John, 2026-12-18:
+  // "should be no emails, no auto text, no drip, on those days"). Same five days as the
+  // email blackout below, so texts, emails and drips all stop together.
+  s.add(fmt(y, 12, 24)); s.add(fmt(y, 12, 31)); s.add(fmt(y, 1, 2))
   _cache[y] = s
   return s
 }

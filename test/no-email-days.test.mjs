@@ -1,8 +1,8 @@
 // No email on Dec 24, 25, 31 or Jan 1, 2 (John, 2026-12-10: "block all emails on dec 24
 // and 25 and 31 and January 1 and 2").
 //
-// Email only. Texts keep following isUsHoliday, so Dec 24, Dec 31 and Jan 2 are ordinary
-// texting days.
+// Since 2026-12-18 automated texts stop on the same five days too (isUsHoliday includes
+// them): "should be no emails, no auto text, no drip, on those days".
 import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -38,8 +38,10 @@ test('the day is the Central day, start to finish', () => {
   assert.equal(isEmailBlackoutDay(new Date('2027-01-03T06:00:00Z')), false, 'Jan 3, midnight CT')
 })
 
-test('texting days do not change', () => {
-  for (const d of ['2026-12-24', '2026-12-31', '2027-01-02']) assert.equal(isUsHoliday(noonCT(d)), false, d)
+test('automated texts stop on the same five days (John, 2026-12-18), and not around them', () => {
+  for (const d of BLOCKED) assert.equal(isUsHoliday(noonCT(d)), true, d)
+  for (const d of OPEN) assert.equal(isUsHoliday(noonCT(d)), false, d)
+  assert.equal(isUsHoliday(noonCT('2030-12-24')), true, 'every year')
 })
 
 test('an email due on a blocked day moves to the next open day at the same time', () => {
@@ -145,11 +147,12 @@ test('the Facebook ad follow-up email is postponed to the next open day at 9 AM,
   }
 })
 
-test('an automation holds its email on Dec 24 but still sends its text', async () => {
+test('an automation holds both its email and its text on Dec 24', async () => {
   const { automationBlockedToday } = await import('../server/routes/automations.js')
   assert.equal(automationBlockedToday('send_email', noonCT('2026-12-24')), true)
   assert.equal(automationBlockedToday('send_property_recommendation', noonCT('2026-12-24')), true)
-  assert.equal(automationBlockedToday('send_text', noonCT('2026-12-24')), false)
+  assert.equal(automationBlockedToday('send_text', noonCT('2026-12-24')), true)
+  assert.equal(automationBlockedToday('send_text', noonCT('2026-12-23')), false)
   assert.equal(automationBlockedToday('send_text', noonCT('2026-12-25')), true, 'the holiday rule still covers texts')
   assert.equal(automationBlockedToday('send_email', noonCT('2026-12-23')), false)
   assert.equal(automationBlockedToday('add_tag', noonCT('2026-12-24')), false)
