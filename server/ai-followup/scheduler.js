@@ -153,7 +153,8 @@ function nextNineCentral(isBlocked = isUsHoliday, from = new Date()) {
   const d = new Date(from)
   d.setUTCSeconds(0, 0)
   d.setUTCMinutes(Math.floor(d.getUTCMinutes() / 15) * 15)
-  for (let i = 0; i < 4 * 24 * 9; i++) {
+  // Up to 21 days ahead: the 2026 holiday break (Dec 24 - Jan 3) is 11 days long.
+  for (let i = 0; i < 4 * 24 * 21; i++) {
     const m = localMinutes(d)
     if (m >= 540 && m < 555 && !isBlocked(d)) return d.toISOString()   // 09:00-09:14 local
     d.setUTCMinutes(d.getUTCMinutes() + 15)
@@ -201,7 +202,9 @@ function businessSlot(date, offsetMin = 0) {
   // Day 2026 and destroyed that way, so the first message she ever got was Day 4 and she
   // replied "Yes. Who is this?". Bumping a holiday can land on a Saturday, and rolling a
   // weekend can land on a holiday, so the two run together until both are satisfied.
-  for (let i = 0; i < 8; i++) {
+  // 30 steps, not 8: 8 ran out inside the 11-day 2026 holiday break and could leave a
+  // stage on a blocked day (Jan 2), to be refused and re-deferred.
+  for (let i = 0; i < 30; i++) {
     const wd = new Date(d).toLocaleString('en-US', { timeZone: 'America/Chicago', weekday: 'short' })
     if (wd === 'Sat') { d.setUTCDate(d.getUTCDate() + 2); continue }
     if (wd === 'Sun') { d.setUTCDate(d.getUTCDate() + 1); continue }
