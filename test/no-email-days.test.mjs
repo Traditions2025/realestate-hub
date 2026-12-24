@@ -9,7 +9,7 @@ import http from 'node:http'
 import express from 'express'
 import db, { initDb } from '../server/database.js'
 await initDb()
-const { isUsHoliday, isEmailBlackoutDay, isNoEmailDay, bumpPastNoEmailDays } = await import('../server/holidays.js')
+const { isUsHoliday, isEmailBlackoutDay, isNoEmailDay, bumpPastNoEmailDays, bumpPastHolidays } = await import('../server/holidays.js')
 const { default: emailRouter, sendSequenceEmail } = await import('../server/routes/email.js')
 const { enrollInDrip, dripTick } = await import('../server/routes/drips.js')
 
@@ -17,7 +17,7 @@ const noonCT = (ymd) => new Date(ymd + 'T18:00:00Z')
 const ctDay = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso))
 const at = (ymd) => mock.timers.enable({ apis: ['Date'], now: noonCT(ymd) })
 const BLOCKED = ['2026-12-24', '2026-12-25', '2026-12-31', '2027-01-01', '2027-01-02']
-const OPEN = ['2026-12-23', '2026-12-26', '2026-12-30', '2027-01-03']
+const OPEN = ['2026-12-23', '2027-01-04', '2027-12-23', '2027-12-30']
 
 let seq = 0
 const mkClient = () => Number(db.run(
@@ -44,9 +44,34 @@ test('automated texts stop on the same five days (John, 2026-12-18), and not aro
   assert.equal(isUsHoliday(noonCT('2030-12-24')), true, 'every year')
 })
 
+test('2026 break: no text, email or drip Dec 24 - Jan 3; back on Mon Jan 4, 2027 (John, 2026-12-24)', async () => {
+  const { automationBlockedToday } = await import('../server/routes/automations.js')
+  const c = client(mkClient())
+  const BREAK = ['2026-12-24', '2026-12-25', '2026-12-26', '2026-12-27', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03']
+  for (const d of BREAK) {
+    assert.equal(isUsHoliday(noonCT(d)), true, `no automated text on ${d}`)
+    assert.equal(isNoEmailDay(noonCT(d)), true, `no email or drip on ${d}`)
+    assert.equal(automationBlockedToday('send_text', noonCT(d)), true)
+    assert.equal(automationBlockedToday('send_email', noonCT(d)), true)
+    at(d)
+    try {
+      const r = await sendSequenceEmail(c, { subject: 's', body: 'b' }, 'drip_20')
+      assert.equal(r.ok, false, `drip email refused on ${d}`)
+    } finally { mock.timers.reset() }
+  }
+  assert.equal(isUsHoliday(noonCT('2027-01-04')), false, 'texts back on Monday Jan 4')
+  assert.equal(isNoEmailDay(noonCT('2027-01-04')), false, 'emails and drips back on Monday Jan 4')
+  assert.equal(isUsHoliday(noonCT('2026-12-23')), false, 'Dec 23 was a normal day')
+  assert.equal(isUsHoliday(noonCT('2027-12-26')), false, 'a one-off, not every year')
+  assert.equal(isNoEmailDay(noonCT('2027-12-28')), false, 'a one-off, not every year')
+  assert.equal(isUsHoliday(noonCT('2028-01-03')), false, 'a one-off, not every year')
+})
+
 test('an email due on a blocked day moves to the next open day at the same time', () => {
-  assert.equal(bumpPastNoEmailDays('2026-12-24T18:00:00.000Z'), '2026-12-26T18:00:00.000Z')
-  assert.equal(bumpPastNoEmailDays('2026-12-31T18:00:00.000Z'), '2027-01-03T18:00:00.000Z')
+  assert.equal(bumpPastNoEmailDays('2026-12-24T18:00:00.000Z'), '2027-01-04T18:00:00.000Z', '2026 break: held until Mon Jan 4')
+  assert.equal(bumpPastNoEmailDays('2027-12-24T18:00:00.000Z'), '2027-12-26T18:00:00.000Z', 'other years: Dec 26')
+  assert.equal(bumpPastNoEmailDays('2026-12-31T18:00:00.000Z'), '2027-01-04T18:00:00.000Z')
+  assert.equal(bumpPastHolidays('2026-12-28T18:00:00.000Z'), '2027-01-04T18:00:00.000Z', 'texts too')
   assert.equal(bumpPastNoEmailDays('2026-12-23T18:00:00.000Z'), '2026-12-23T18:00:00.000Z')
 })
 
@@ -75,7 +100,7 @@ test('an answer to something the lead just did still goes', async () => {
   } finally { mock.timers.reset() }
 })
 
-test('a drip step due on Dec 24 waits for Dec 26 and keeps its place', async () => {
+test('a drip step due on Dec 24 waits for Mon Jan 4 (2026 break) and keeps its place', async () => {
   const drip = Number(db.run('INSERT INTO drip_campaigns (name, steps) VALUES (?,?)',
     ['Blackout drip', JSON.stringify([{ subject: 'hi', body: 'x', delay_days: 0, send_time: '09:00', send_time_end: '17:00' }])]).lastInsertRowid)
   const cid = mkClient()
@@ -86,17 +111,17 @@ test('a drip step due on Dec 24 waits for Dec 26 and keeps its place', async () 
   const e = db.get('SELECT * FROM drip_enrollments WHERE id=?', [eid])
   assert.equal(e.status, 'active')
   assert.equal(e.current_step, 0, 'the step was not used up')
-  assert.equal(ctDay(e.next_run_at), '2026-12-26')
+  assert.equal(ctDay(e.next_run_at), '2027-01-04')
 })
 
-test('someone enrolled on Dec 31 is first emailed Jan 3', () => {
+test('someone enrolled on Dec 31 is first emailed Jan 4 (2026 break)', () => {
   const drip = Number(db.run('INSERT INTO drip_campaigns (name, steps) VALUES (?,?)',
     ['Blackout drip 2', JSON.stringify([{ subject: 'hi', body: 'x', delay_days: 0, send_time: '09:00', send_time_end: '17:00' }])]).lastInsertRowid)
   const cid = mkClient()
   at('2026-12-31')
   let id
   try { id = enrollInDrip(drip, cid) } finally { mock.timers.reset() }
-  assert.equal(ctDay(db.get('SELECT next_run_at FROM drip_enrollments WHERE id=?', [id]).next_run_at), '2027-01-03')
+  assert.equal(ctDay(db.get('SELECT next_run_at FROM drip_enrollments WHERE id=?', [id]).next_run_at), '2027-01-04')
 })
 
 test('Bulk Email refuses on a blocked day and sends nothing', async () => {
@@ -135,7 +160,7 @@ test('the Inbox refuses one email to several leads on a blocked day', async () =
 test('the Facebook ad follow-up email is postponed to the next open day at 9 AM, not lost', async () => {
   const { runDueAiActions } = await import('../server/ai-followup/scheduler.js')
   db.setSetting('ai_followup_enabled', '1')
-  const cases = [['2026-12-24T15:05:00.000Z', '2026-12-26T15:00:00.000Z'], ['2026-12-31T20:00:00.000Z', '2027-01-03T15:00:00.000Z'], ['2027-01-01T20:00:00.000Z', '2027-01-03T15:00:00.000Z']]
+  const cases = [['2026-12-24T15:05:00.000Z', '2027-01-04T15:00:00.000Z'], ['2026-12-31T20:00:00.000Z', '2027-01-04T15:00:00.000Z'], ['2027-01-01T20:00:00.000Z', '2027-01-04T15:00:00.000Z']]
   for (const [when, expected] of cases) {
     const id = db.run("INSERT INTO ai_scheduled_actions (client_id, action_type, execute_at, state, payload_json, dedup_key) VALUES (?,?,?,'pending','{}',?)",
       [mkClient(), 'AI_FB_AD_EMAIL', when, 'blackout_' + when]).lastInsertRowid

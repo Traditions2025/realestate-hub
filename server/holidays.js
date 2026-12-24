@@ -49,6 +49,12 @@ function holidaysForYear(y) {
   // "should be no emails, no auto text, no drip, on those days"). Same five days as the
   // email blackout below, so texts, emails and drips all stop together.
   s.add(fmt(y, 12, 24)); s.add(fmt(y, 12, 31)); s.add(fmt(y, 1, 2))
+  // One-off holiday break: nothing automated from Christmas Eve 2026 until Monday Jan 4,
+  // 2027 (John, 2026-12-24: "just make it no email no text no drip that until January 4
+  // 2027"). Every day Dec 24 2026 - Jan 3 2027 is a full holiday: no automated texts,
+  // emails or drips. Sends due in the break wait for Jan 4 at the same time.
+  if (y === 2026) for (let d = 24; d <= 31; d++) s.add(fmt(2026, 12, d))
+  if (y === 2027) for (let d = 1; d <= 3; d++) s.add(fmt(2027, 1, d))
   _cache[y] = s
   return s
 }
