@@ -49,12 +49,12 @@ function holidaysForYear(y) {
   // "should be no emails, no auto text, no drip, on those days"). Same five days as the
   // email blackout below, so texts, emails and drips all stop together.
   s.add(fmt(y, 12, 24)); s.add(fmt(y, 12, 31)); s.add(fmt(y, 1, 2))
-  // One-off holiday break: nothing automated from Christmas Eve 2026 until Monday Jan 4,
-  // 2027 (John, 2026-12-24: "just make it no email no text no drip that until January 4
-  // 2027"). Every day Dec 24 2026 - Jan 3 2027 is a full holiday: no automated texts,
-  // emails or drips. Sends due in the break wait for Jan 4 at the same time.
-  if (y === 2026) for (let d = 24; d <= 31; d++) s.add(fmt(2026, 12, d))
-  if (y === 2027) for (let d = 1; d <= 3; d++) s.add(fmt(2027, 1, d))
+  // One-off 2026 holiday break, TEXTS (John, 2026-12-24: nothing until Jan 4; then
+  // 2026-12-28: "turn on texting only for today until 12/30 ... but not for emails yet").
+  // Automated texts are off Dec 24-27 and Dec 31 - Jan 3, and back on Dec 28, 29 and 30.
+  // Emails stay off for the whole break: see EMAIL_BREAK_2026 below.
+  if (y === 2026) for (let d = 24; d <= 27; d++) s.add(fmt(2026, 12, d))
+  if (y === 2027) s.add('2027-01-03')
   _cache[y] = s
   return s
 }
@@ -77,8 +77,13 @@ function bumpPast(iso, isBlocked) {
 // and 31 and January 1 and 2"). Kept apart from the holiday list above because that one
 // stops texts too, and John asked for email only.
 const EMAIL_BLACKOUT_MMDD = new Set(['12-24', '12-25', '12-31', '01-01', '01-02'])
+// One-off 2026 holiday break, EMAILS: no automated email or drip from Dec 24 2026 through
+// Jan 3 2027, back on Monday Jan 4 (John, 2026-12-24), even on Dec 28-30 when texts are
+// back on (John, 2026-12-28: "only texting ... but not for emails yet").
+const EMAIL_BREAK_2026 = (ymd) => ymd >= '2026-12-24' && ymd <= '2027-01-03'
 export function isEmailBlackoutDay(dateLike = new Date()) {
-  return EMAIL_BLACKOUT_MMDD.has(chicagoYMD(dateLike).slice(5))
+  const ymd = chicagoYMD(dateLike)
+  return EMAIL_BLACKOUT_MMDD.has(ymd.slice(5)) || EMAIL_BREAK_2026(ymd)
 }
 // Every day automated email stays quiet: the blackout days plus the US holidays.
 export function isNoEmailDay(dateLike = new Date()) {

@@ -1508,7 +1508,7 @@ router.post('/send', async (req, res) => {
 
   // ---- EMAIL (SendGrid) ----
   if (!subject) return res.status(400).json({ error: 'Subject and message are required.' })
-  if (client_ids.length > 1 && isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails to several people are paused on Dec 24, 25, 31 and Jan 1, 2. Nothing was sent.', holiday: true })
+  if (client_ids.length > 1 && isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails to several people are paused for the holidays (Dec 24, 25, 31, Jan 1, 2; this year Dec 24 - Jan 3). Nothing was sent.', holiday: true })
   const results = []
   for (const cid of client_ids) {
     const c = db.get('SELECT * FROM clients WHERE id = ?', [Number(cid)])

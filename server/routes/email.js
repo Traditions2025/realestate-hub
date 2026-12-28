@@ -802,7 +802,7 @@ export async function sendSequenceEmail(client, cfg = {}, category = null) {
   if (isUsHoliday() && !isLeadInitiatedEmail(category)) return { ok: false, reason: 'US holiday - automated email paused' }
   // Dec 24, 25, 31 and Jan 1, 2. Stricter than a holiday: home_value_response is a 45-day
   // sequence rather than the instant answer, so it waits too (its module defers and retries).
-  if (isEmailBlackoutDay() && (category === 'home_value_response' || !isLeadInitiatedEmail(category))) return { ok: false, reason: 'holiday pause - no emails on Dec 24, 25, 31 or Jan 1, 2' }   // "holiday" is what marks it temporary to isTransientBlock
+  if (isEmailBlackoutDay() && (category === 'home_value_response' || !isLeadInitiatedEmail(category))) return { ok: false, reason: 'holiday pause - no automated emails today (Dec 24, 25, 31, Jan 1, 2; 2026 break Dec 24 - Jan 3)' }   // "holiday" is what marks it temporary to isTransientBlock
   // Opted-out contacts are allowed through (tagged), per team policy.
   let subject = cfg.subject, body = cfg.body
   if (cfg.template_id) {
@@ -1360,7 +1360,7 @@ router.post('/bulk', (req, res) => {
   const { client_ids, subject, body, template, all_emails } = req.body
   if (!Array.isArray(client_ids) || client_ids.length === 0) return res.status(400).json({ error: 'client_ids required' })
   // One recipient is a person writing to one lead by hand (recommendations, listing matches).
-  if (client_ids.length > 1 && isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails are paused on Dec 24, 25, 31 and Jan 1, 2. Nothing was sent.', holiday: true })
+  if (client_ids.length > 1 && isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails are paused for the holidays (Dec 24, 25, 31, Jan 1, 2; this year Dec 24 - Jan 3). Nothing was sent.', holiday: true })
   // No recipient cap (Leon, 2026-11-24). The send loop is sequential either way, so a cap
   // only split the operator's work. Nothing here stops a full-list send: the audience the
   // composer passes in is the control.

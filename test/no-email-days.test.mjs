@@ -34,8 +34,8 @@ test('the five days are blocked for email, the days around them are not', () => 
 test('the day is the Central day, start to finish', () => {
   assert.equal(isEmailBlackoutDay(new Date('2026-12-24T05:59:00Z')), false, 'Dec 23, 11:59 PM CT')
   assert.equal(isEmailBlackoutDay(new Date('2026-12-24T06:00:00Z')), true, 'Dec 24, midnight CT')
-  assert.equal(isEmailBlackoutDay(new Date('2027-01-03T05:59:00Z')), true, 'Jan 2, 11:59 PM CT')
-  assert.equal(isEmailBlackoutDay(new Date('2027-01-03T06:00:00Z')), false, 'Jan 3, midnight CT')
+  assert.equal(isEmailBlackoutDay(new Date('2028-01-03T05:59:00Z')), true, 'Jan 2, 11:59 PM CT')
+  assert.equal(isEmailBlackoutDay(new Date('2028-01-03T06:00:00Z')), false, 'Jan 3, midnight CT')
 })
 
 test('automated texts stop on the same five days (John, 2026-12-18), and not around them', () => {
@@ -44,14 +44,16 @@ test('automated texts stop on the same five days (John, 2026-12-18), and not aro
   assert.equal(isUsHoliday(noonCT('2030-12-24')), true, 'every year')
 })
 
-test('2026 break: no text, email or drip Dec 24 - Jan 3; back on Mon Jan 4, 2027 (John, 2026-12-24)', async () => {
+test('2026 break: no email or drip Dec 24 - Jan 3; texts off too except Dec 28-30; all back Mon Jan 4 (John, 2026-12-24 and 12-28)', async () => {
   const { automationBlockedToday } = await import('../server/routes/automations.js')
   const c = client(mkClient())
   const BREAK = ['2026-12-24', '2026-12-25', '2026-12-26', '2026-12-27', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03']
+  const TEXTS_ON = new Set(['2026-12-28', '2026-12-29', '2026-12-30'])
   for (const d of BREAK) {
-    assert.equal(isUsHoliday(noonCT(d)), true, `no automated text on ${d}`)
+    const textOff = !TEXTS_ON.has(d)
+    assert.equal(isUsHoliday(noonCT(d)), textOff, `automated text ${textOff ? 'off' : 'on'} on ${d}`)
     assert.equal(isNoEmailDay(noonCT(d)), true, `no email or drip on ${d}`)
-    assert.equal(automationBlockedToday('send_text', noonCT(d)), true)
+    assert.equal(automationBlockedToday('send_text', noonCT(d)), textOff)
     assert.equal(automationBlockedToday('send_email', noonCT(d)), true)
     at(d)
     try {
@@ -71,7 +73,9 @@ test('an email due on a blocked day moves to the next open day at the same time'
   assert.equal(bumpPastNoEmailDays('2026-12-24T18:00:00.000Z'), '2027-01-04T18:00:00.000Z', '2026 break: held until Mon Jan 4')
   assert.equal(bumpPastNoEmailDays('2027-12-24T18:00:00.000Z'), '2027-12-26T18:00:00.000Z', 'other years: Dec 26')
   assert.equal(bumpPastNoEmailDays('2026-12-31T18:00:00.000Z'), '2027-01-04T18:00:00.000Z')
-  assert.equal(bumpPastHolidays('2026-12-28T18:00:00.000Z'), '2027-01-04T18:00:00.000Z', 'texts too')
+  assert.equal(bumpPastHolidays('2026-12-26T18:00:00.000Z'), '2026-12-28T18:00:00.000Z', 'texts: back on Dec 28')
+  assert.equal(bumpPastHolidays('2026-12-31T18:00:00.000Z'), '2027-01-04T18:00:00.000Z', 'texts: Dec 31 - Jan 3 off')
+  assert.equal(bumpPastNoEmailDays('2026-12-28T18:00:00.000Z'), '2027-01-04T18:00:00.000Z', 'emails: still off Dec 28')
   assert.equal(bumpPastNoEmailDays('2026-12-23T18:00:00.000Z'), '2026-12-23T18:00:00.000Z')
 })
 
