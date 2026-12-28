@@ -308,3 +308,19 @@ test('submissions from before the new fields still get asked, not skipped', () =
   assert.equal(known(cid, 'condition_gap'), false)
   assert.equal(known(cid, 'remodel_depth'), false)
 })
+
+test('the profile box shows every answer of a wrapped notification (John, 2026-12-28)', async () => {
+  const { parseHomeValueEmail } = await import('../server/home-value-intake.js')
+  const { submissionQA, saveAnswers, initHvAnswers } = await import('../server/home-value-answers.js')
+  initHvAnswers()
+  const cid = Number(db.run('INSERT INTO clients (first_name, last_name, type, status, email) VALUES (?,?,?,?,?)', ['Test', 'Account', 'seller', 'new', 'test.wrap@example.com']).lastInsertRowid)
+  const body = ' *First_Name*: Test\n\n *Email*: test.wrap@example.com\n\n *Questions*: HOME VALUE REQUEST 1 TEST ST HOW\nEXTENSIVE - Kitchen: partial remodel - Bathroom: full remodel - Basement:\nfinished BASEMENT Full basement, mostly finished GARAGE AND PARKING 4+\nstall, attached Also: extra driveway space, heated garage Thinking about\nselling: Just curious\n\n *HV_Submission_ID*: HV-20261222-WRAP\n\n *HV_Data*:\nid=HV-20261222-WRAP;cond=10;beds=5;bathsf=3;bathsh=1;upd=Roof:6-10,Water\nheater:3-5,Deck:3-5;bsmt=full|mostly;gar=4+|attached;time=Just\ncurious;buy=yes\n\n  View Lead Details'
+  const saved = saveAnswers(cid, parseHomeValueEmail(body), { submittedAt: '2026-12-22T21:21:00.000Z' })
+  assert.equal(saved.ok, true, saved.reason)
+  const qa = Object.fromEntries(submissionQA(cid).pairs.map(p => [p.q, p.a]))
+  assert.equal(qa["What have you updated while you've owned the home?"], 'Roof (6-10 yrs), Water heater (3-5 yrs), Deck (3-5 yrs)')
+  assert.equal(qa['How extensive were those updates?'], 'kitchen a partial remodel, bathroom a full remodel, basement finished')
+  assert.equal(qa['Tell us a little about the basement'], 'full, mostly finished')
+  assert.equal(qa['What kind of garage and parking does the home have?'], '4+ stall, attached, extra driveway space, heated garage')
+  assert.equal(qa['I am planning to move'], 'Just curious')
+})

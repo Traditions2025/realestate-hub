@@ -719,11 +719,14 @@ router.post('/home-value/run', async (req, res) => {
 router.post('/home-value/intake', async (req, res) => {
   try {
     const { pollHomeValueSubmissions } = await import('../home-value-intake.js')
+    // repair=1 re-stores the ANSWERS of past submissions only (no email, text or lead change).
+    const repair = !!req.body?.repair
     res.json(await pollHomeValueSubmissions({
-      sinceDays: Math.min(Number(req.body?.sinceDays) || 3, 60),
-      max: Math.min(Number(req.body?.max) || 25, 100),
+      sinceDays: Math.min(Number(req.body?.sinceDays) || 3, repair ? 120 : 60),
+      max: Math.min(Number(req.body?.max) || 25, repair ? 300 : 100),
       dryRun: !!req.body?.dry,
       recordOnly: !!req.body?.recordOnly,
+      repair,
     }))
   } catch (e) { res.status(500).json({ error: e.message }) }
 })

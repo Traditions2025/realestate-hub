@@ -98,7 +98,37 @@ export function parseHomeValueEmail(text) {
     const m = t.match(new RegExp('^\\s*\\*?\\s*' + label + '\\s*\\*?\\s*:\\s*(.+)$', 'im'))
     return m ? m[1].trim() : ''
   }
-  const money = (s) => { const n = Number(String(s || '').replace(/[^0-9.]/g, '')); return n > 0 ? Math.round(n) : null }
+  // A long value WRAPS in the plain-text mail: Sierra hard-wraps at ~76 columns, breaking at
+  // a space. sub() reads one line, so HV_Data stopped at "...Windows:3-5,Water" and every
+  // update after it, the basement and the garage were lost (Joseph Kempenich,
+  // HV-20261222-QLNL; John, 2026-12-28). subBlock reads on to the end of the field - a blank line, the
+  // next *Label*:, or a bare form label in the stored-note format - and rejoins the wrapped
+  // lines with the space the wrap replaced.
+  const NEXT_FIELD = /^\s*(?:\*[^*\n]+\*\s*:|(?:HV_\w+|First_Name|Last_Name|Email(?: Address)?|Phone|Sent_From|form_type|Questions(?:\s*\/\s*Comments)?)\s*:|View Lead Details)/i
+  const subBlock = (label) => {
+    const m = t.match(new RegExp('^\\s*\\*?\\s*' + label + '\\s*\\*?\\s*:[ \\t]*\\n?', 'im'))
+    if (!m) return ''
+    const lines = []
+    for (const line of t.slice(m.index + m[0].length).split('\n')) {
+      if (!line.trim() || (lines.length && NEXT_FIELD.test(line))) break
+      lines.push(line.trim())
+    }
+    return lines.join(' ').trim()
+  }
+  // The readable block, unwrapped. Remodel depth and the parking extras reach us ONLY here:
+  // the live form leaves lvlk/lvlb/lvlbs and park out of HV_Data (seen on HV-20261222-QLNL),
+  // so they are read back from "HOW EXTENSIVE - Kitchen: partial remodel - ..." and
+  // "GARAGE AND PARKING 4+ stall, attached Also: extra driveway space, heated garage".
+  const flat = t.replace(/\s+/g, ' ')
+  const section = (head) => (flat.match(new RegExp(head + ' (.*?)(?= BASEMENT | GARAGE AND PARKING | Thinking about selling:| Would need to buy| Anything else| Reference:|$)')) || [])[1] || ''
+  const depthText = section('HOW EXTENSIVE')
+  const depthOf = (re) => ((depthText.match(re) || [])[1] || '').trim().toLowerCase()
+  const level = (v, basement) => !v ? ''
+    : /not sure|unsure/.test(v) ? 'unsure'
+    : basement ? (/remodel/.test(v) ? 'remodeled' : /partial/.test(v) ? 'partial' : /finish/.test(v) ? 'finished' : '')
+    : /full/.test(v) ? 'full' : /partial/.test(v) ? 'partial' : /cosmetic|refresh/.test(v) ? 'cosmetic' : ''
+  const parkingText = ((section('GARAGE AND PARKING').match(/Also:\s*(.*)$/i) || [])[1] || '').trim()
+  const money =(s) => { const n = Number(String(s || '').replace(/[^0-9.]/g, '')); return n > 0 ? Math.round(n) : null }
 
   // Most specific first: `Email Address` before `Email`, or the looser one wins on a
   // seller-site body and reads the wrong half of the label.
@@ -144,16 +174,21 @@ export function parseHomeValueEmail(text) {
     // The whole submission on one line: beds, baths, update ages, remodel depth, basement
     // and garage. Carried through raw and decoded by home-value-answers.js, so the parser
     // stays a parser and the storage decisions live in one place.
-    HV_Data: sub('HV_Data'),
+    HV_Data: subBlock('HV_Data'),
+    // Read from the readable block (see depthText above); empty when it is not there.
+    remodel_kitchen: level(depthOf(/Kitchen:\s*(.*?)(?: - |$)/i), false),
+    remodel_bath: level(depthOf(/Bathroom(?:s|\(s\))?:\s*(.*?)(?: - |$)/i), false),
+    remodel_basement: level(depthOf(/Basement:\s*(.*?)(?: - |$)/i), true),
+    parking: parkingText,
     // Prose answers arrive as their OWN labelled fields, never inside HV_Data: homeowners
     // write ';', '|' and '=' and HV_Data's safe() strips those as separators, which would
     // damage the one sentence we quote back to them on the phone. HV_Condition_Gap is the
     // name the form sends; HV_Make_It_10 is read only as a tolerant fallback and will
     // never actually arrive.
-    condition_gap: sub('HV_Condition_Gap') || sub('HV_Make_It_10'),
-    work_notes: sub('HV_Work_Notes'),
-    basement_notes: sub('HV_Basement_Notes'),
-    other_notes: sub('HV_Notes'),
+    condition_gap: subBlock('HV_Condition_Gap') || subBlock('HV_Make_It_10'),
+    work_notes: subBlock('HV_Work_Notes'),
+    basement_notes: subBlock('HV_Basement_Notes'),
+    other_notes: subBlock('HV_Notes'),
     address: street, city, state: stZip ? stZip[1].toUpperCase() : '', zip: stZip && stZip[2] ? stZip[2] : '',
     address_full: addressLine,
     timeframe: sub('I am Planning to Move') || sub('Moving_When') || sub('HV_Timeline'),
@@ -604,7 +639,7 @@ async function sendSubmissionAlert({ client, sub, created, visitNo }) {
     'Matt Smith Team', subject, html, null, [], [], [], 'home_value_alert')
 }
 
-export async function pollHomeValueSubmissions({ sinceDays = 3, max = 25, dryRun = false, recordOnly = false } = {}) {
+export async function pollHomeValueSubmissions({ sinceDays = 3, max = 25, dryRun = false, recordOnly = false, repair = false } = {}) {
   const { searchMailboxesBySubject } = await import('./gmail-inbox.js')
   const since = new Date(Date.now() - sinceDays * 86400000).toISOString().slice(0, 10)
   let searched = 0
@@ -622,6 +657,22 @@ export async function pollHomeValueSubmissions({ sinceDays = 3, max = 25, dryRun
   for (const m of messages) {
     const sub = parseHomeValueEmail(m.body)
     if (!sub.email) { results.push({ date: m.date, skipped: 'could not parse an email address' }); continue }
+    // REPAIR: re-store the answers of submissions already processed, so ones stored by the
+    // one-line reader (wrapped HV_Data, John 2026-12-28) get their full answers. Answers
+    // only: no email, no text, no tag, no lead change. Only submissions with a reference,
+    // because saveAnswers replaces on that id; without one it would add a second row.
+    if (repair) {
+      const client = sub.submission_id ? findLead(sub) : null
+      if (!client) { results.push({ date: m.date, name: sub.name, skipped: sub.submission_id ? 'no matching lead' : 'no submission reference' }); continue }
+      const { initHvAnswers, saveAnswers, parseHvData } = await import('./home-value-answers.js')
+      initHvAnswers()
+      const prior = db.get('SELECT submitted_at, updates FROM home_value_answers WHERE submission_id=?', [sub.submission_id])
+      const count = (j) => { try { return Object.keys(JSON.parse(j || '{}') || {}).length } catch { return 0 } }
+      if (!dryRun) saveAnswers(client.id, sub, { submittedAt: prior?.submitted_at || m.date })
+      results.push({ date: m.date, name: sub.name, client_id: client.id, submission_id: sub.submission_id, repaired: !dryRun,
+        updates_before: prior ? count(prior.updates) : null, updates_now: Object.keys(parseHvData(sub.HV_Data).updates).length })
+      continue
+    }
     const r = await handleHomeValueSubmission(sub, { submittedAt: m.date, dryRun, recordOnly })
     results.push({ date: m.date, name: sub.name, ...r })
   }

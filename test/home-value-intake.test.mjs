@@ -266,3 +266,79 @@ test('the sync whitelist covers every Hub-invented tag, and nothing else', () =>
     'Address', 'Addresses',   // must not be caught by the Address prefixes
   ]) assert.equal(!!pred(t), false, `${t} is Sierra-owned and must not be force-kept`)
 })
+
+// The plain-text mail HARD-WRAPS long values at ~76 columns (John, 2026-12-28: a 13-update
+// submission showed only Roof, Siding, Windows on the profile). Same layout as the real
+// notification for HV-20261222-QLNL, with a made-up person and address.
+const WRAPPED = `
+ The following info was submitted from MattSmithTeam.com at
+ 12/22/2026 03:21 PM.
+
+*MattSmithTeam.com: Home Value Request*
+
+ *Sent_From*: https://www.mattsmithteam.com/home-value/
+
+ *form_type*: 1
+
+ *First_Name*: Test
+
+ *Last_Name*: Account
+
+ *Email*: test.account@example.com
+
+ *Phone*: (319) 555-0100
+
+ *Questions*: HOME VALUE REQUEST 100 TEST ST SE, CEDAR RAPIDS, IA, 52403 5
+bed | 3 full + 1 half bath Owner rates the condition: 10 out of 10 UPDATES
+WHILE THEY OWNED IT - Roof (6-10 years) - Siding (6-10 years) - Windows
+(3-5 years) - Water heater (3-5 years) - Kitchen (3-5 years) - Primary
+bathroom (3-5 years) HOW
+EXTENSIVE - Kitchen: partial remodel - Bathroom: full remodel - Basement:
+finished BASEMENT Full basement, mostly finished GARAGE AND PARKING 4+
+stall, attached Also: extra driveway space, heated garage Thinking about
+selling: Just curious Would need to buy another home: yes Reference:
+HV-20261222-TEST Source: mattsmithteam.com/home-value
+
+ *HV_Submission_ID*: HV-20261222-TEST
+
+ *HV_Address*: 100 TEST ST SE, CEDAR RAPIDS, IA, 52403
+
+ *HV_Condition*: 10
+
+ *HV_Timeline*: Just curious
+
+ *HV_Would_Buy*: yes
+
+ *HV_Work_Notes*: We redid the whole kitchen and both bathrooms over two
+summers, new cabinets and tile
+
+ *HV_Data*:
+id=HV-20261222-TEST;cond=10;beds=5;bathsf=3;bathsh=1;upd=Roof:6-10,Siding:6-10,Windows:3-5,Water
+heater:3-5,Kitchen:3-5,Primary bathroom:3-5,Basement
+finished or
+remodeled:3-5,Driveway:3-5;bsmt=full|mostly;gar=4+|attached;time=Just
+curious;buy=yes;zip=52403
+
+  View Lead Details
+<https://example.com/lead-detail.aspx?id=1>`
+
+test('a wrapped HV_Data is read to its end, not to the first line break', async () => {
+  const { parseHvData } = await import('../server/home-value-answers.js')
+  const sub = parseHomeValueEmail(WRAPPED)
+  const d = parseHvData(sub.HV_Data)
+  assert.deepEqual(Object.keys(d.updates), ['Roof', 'Siding', 'Windows', 'Water heater', 'Kitchen', 'Primary bathroom', 'Basement finished or remodeled', 'Driveway'])
+  assert.equal(d.basement_type, 'full'); assert.equal(d.basement_finish, 'mostly')
+  assert.equal(d.garage_stalls, '4+'); assert.equal(d.garage_type, 'attached')
+  assert.equal(d.zip, '52403', 'the last pair survives')
+  assert.doesNotMatch(sub.HV_Data, /View Lead/, 'stops at the end of the field')
+  assert.equal(sub.work_notes, 'We redid the whole kitchen and both bathrooms over two summers, new cabinets and tile')
+  assert.equal(sub.submission_id, 'HV-20261222-TEST')
+})
+
+test('remodel depth and parking extras come from the readable block when HV_Data has none', () => {
+  const sub = parseHomeValueEmail(WRAPPED)
+  assert.equal(sub.remodel_kitchen, 'partial')
+  assert.equal(sub.remodel_bath, 'full')
+  assert.equal(sub.remodel_basement, 'finished')
+  assert.equal(sub.parking, 'extra driveway space, heated garage')
+})
