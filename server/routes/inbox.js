@@ -14,6 +14,7 @@ import { notifyNewInbound } from '../gmail-inbox.js'
 import { twilioWebhookGuard } from '../twilio-webhook.js'
 import { isStopStatus, stopSequencesForClient } from '../lead-sequences.js'
 import { isUsHoliday, isEmailBlackoutDay } from '../holidays.js'
+import { automatedTextsOff, automatedEmailsOff } from '../send-switch.js'
 import { detectColdSeller, COLD_SELLER_PHILOSOPHY, FOLLOWUP_DOCTRINE, FOLLOWUP_ANGLES } from '../ai-followup/prompts.js'
 
 // MMS uploads live next to the DB (the persistent /data disk on Render) and are
@@ -1227,6 +1228,7 @@ router.post('/bulk-text', async (req, res) => {
   if (!parts.length) return res.status(400).json({ error: 'A message is required.' })
   // No mass texts on US holidays (Central). Individual manual replies still work.
   if (isUsHoliday()) return res.status(400).json({ error: "It's a US holiday — mass texting is paused so nothing goes out to leads today.", holiday: true })
+  if (automatedTextsOff()) return res.status(400).json({ error: 'Automated texts are switched off in Settings, so mass texting is paused too. Nothing was sent. One-to-one texts still work.', switched_off: true })
   const msg = parts.join('\n\n')   // combined form for the campaign record + dup guard
   const { sendSms, twilioConfigured } = await import('../twilio.js')
   if (!twilioConfigured()) return res.status(400).json({ error: 'Texting isn’t connected yet.' })
@@ -1509,6 +1511,7 @@ router.post('/send', async (req, res) => {
   // ---- EMAIL (SendGrid) ----
   if (!subject) return res.status(400).json({ error: 'Subject and message are required.' })
   if (client_ids.length > 1 && isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails to several people are paused for the holidays (Dec 24, 25, 31, Jan 1, 2; this year Dec 24 - Jan 3). Nothing was sent.', holiday: true })
+  if (client_ids.length > 1 && automatedEmailsOff()) return res.status(400).json({ error: 'Automated emails are switched off in Settings, so emails to several people are paused too. Nothing was sent. One-to-one emails still work.', switched_off: true })
   const results = []
   for (const cid of client_ids) {
     const c = db.get('SELECT * FROM clients WHERE id = ?', [Number(cid)])

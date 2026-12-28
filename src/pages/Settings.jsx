@@ -219,6 +219,9 @@ export default function Settings() {
         <>
         <div className="settings-cols">
           <div className="settings-col">
+            <SettingsGroup id="sending" title="Sending" desc="Turn every automated text or email off, and back on, in one place." defaultOpen>
+          <SendingSwitches />
+            </SettingsGroup>
             <SettingsGroup id="general" title="General" desc="Account identity and the email signature used across the Hub." defaultOpen>
           {/* Account info */}
           <section className="detail-section">
@@ -552,6 +555,63 @@ function AppearanceSettings() {
 
 // Collapsible settings category. Children stay MOUNTED when collapsed (display:none)
 // so unsaved field values survive and nothing reloads on toggle.
+// The team's OFF switch for automated sending (server/send-switch.js). One switch for texts,
+// one for emails, each covering every plan: drips, FSBO, Cancelled/Expired, Off Market,
+// Home Value, Facebook ad campaigns, automations, scheduled texts and the AI. Held messages
+// wait and continue when the switch goes back on; nothing is skipped.
+function SendingSwitches() {
+  const [s, setS] = React.useState(undefined)
+  const [saving, setSaving] = React.useState('')
+  const load = () => authFetch('/api/settings/sending').then(r => r.json()).then(setS).catch(() => setS(null))
+  React.useEffect(() => { load() }, [])
+  const flip = async (key, off) => {
+    const what = key === 'texts_off' ? 'texts' : 'emails'
+    const ok = await confirmDialog(off
+      ? { title: `Turn off all automated ${what}?`, body: `Every plan, campaign, automation and AI ${what === 'texts' ? 'text' : 'email'} will wait until you turn this back on. Nothing is skipped or lost. One-to-one ${what} you send yourself still go out.`, confirmLabel: `Turn off ${what}`, danger: true }
+      : { title: `Turn automated ${what} back on?`, body: `Everything that was waiting starts going out again at its normal pace, within the hour.`, confirmLabel: `Turn ${what} on` })
+    if (!ok) return
+    setSaving(key)
+    try {
+      const r = await authFetch('/api/settings/sending', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ [key]: off }) })
+      const j = await r.json()
+      if (!r.ok) throw new Error(j.error || 'Could not save')
+      setS(j)
+      notify(off ? `✓ Automated ${what} are off` : `✓ Automated ${what} are back on`)
+      window.dispatchEvent(new Event('sending-switch-changed'))
+    } catch (e) { notify(`✗ Could not save: ${e.message}`) } finally { setSaving('') }
+  }
+  if (s === undefined) return <section className="detail-section"><div style={{ color: 'var(--text-muted)', fontSize: 15.5 }}>Loading…</div></section>
+  if (s === null) return <section className="detail-section"><div style={{ color: '#ef4444', fontSize: 15.5 }}>Could not load the sending switches.</div></section>
+  const when = (iso) => iso ? new Date(iso).toLocaleString('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' CT' : ''
+  const row = (key, title, covers, off, at, by) => (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '12px 14px', borderRadius: 10, border: `1px solid ${off ? '#f59e0b' : 'var(--border)'}`, background: off ? 'rgba(245,158,11,.08)' : 'var(--bg-secondary)' }}>
+      <div style={{ flex: 1, minWidth: 240 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <strong style={{ fontSize: 16 }}>{title}</strong>
+          <span style={{ fontSize: 13.5, padding: '2px 10px', borderRadius: 999, fontWeight: 700, background: off ? '#fef3c7' : '#dcfce7', color: off ? '#b45309' : '#15803d' }}>{off ? 'OFF' : 'ON'}</span>
+        </div>
+        <div style={{ fontSize: 14.5, color: 'var(--text-muted)', marginTop: 4 }}>{covers}</div>
+        {at && <div style={{ fontSize: 13.5, color: 'var(--text-muted)', marginTop: 4 }}>Turned {off ? 'off' : 'on'} {when(at)}{by ? ` by ${by}` : ''}</div>}
+      </div>
+      <button className={off ? 'btn btn-primary' : 'btn btn-secondary'} disabled={!!saving} onClick={() => flip(key, !off)}>
+        {saving === key ? 'Saving…' : off ? 'Turn back on' : 'Turn off'}
+      </button>
+    </div>
+  )
+  return (
+    <section className="detail-section">
+      <h4 style={{ margin: 0 }}>Automated texts and emails</h4>
+      <p style={{ fontSize: 14.5, color: 'var(--text-muted)', margin: '6px 0 12px' }}>
+        Use these to stop all plans at once, for a holiday or if the email or texting service has a problem. Messages wait while a switch is off and continue when it is back on. Texts and emails you send yourself, the missed-call text-back, and appointment confirmations and reminders still go out.
+      </p>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {row('texts_off', 'Automated texts', 'FSBO, Cancelled/Expired, Off Market, Home Value, Facebook ad and seller campaigns, automations, scheduled texts, mass texts and AI follow-up.', s.texts_off, s.texts_changed_at, s.texts_changed_by)}
+        {row('emails_off', 'Automated emails', 'Every drip plan, the Home Value sequence, Facebook ad and listing campaign emails, automation emails and emails to several people at once.', s.emails_off, s.emails_changed_at, s.emails_changed_by)}
+      </div>
+    </section>
+  )
+}
+
 function SettingsGroup({ id, title, desc, defaultOpen = false, children }) {
   const [open, setOpen] = React.useState(() => { try { const v = localStorage.getItem('settings_group_' + id); return v == null ? defaultOpen : v === '1' } catch { return defaultOpen } })
   const toggle = () => setOpen(o => { try { localStorage.setItem('settings_group_' + id, o ? '0' : '1') } catch {}; return !o })

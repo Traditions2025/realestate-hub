@@ -645,6 +645,24 @@ async function start() {
     if (enabled !== undefined) db.setSetting('twilio_enabled', enabled ? '1' : '0')
     res.json({ success: true })
   })
+  // The team's OFF switch for automated texts and emails (send-switch.js). Readable by
+  // everyone signed in, so the whole team sees the banner; only settings.edit can flip it.
+  app.get('/api/settings/sending', async (_req, res) => {
+    const { sendSwitchState } = await import('./send-switch.js')
+    res.json(sendSwitchState())
+  })
+  app.post('/api/settings/sending', requirePermission('settings.edit'), async (req, res) => {
+    const b = req.body || {}
+    const patch = {}
+    if (typeof b.texts_off === 'boolean') patch.texts_off = b.texts_off
+    if (typeof b.emails_off === 'boolean') patch.emails_off = b.emails_off
+    if (!Object.keys(patch).length) return res.status(400).json({ error: 'texts_off or emails_off (true/false) is required' })
+    const { setSendSwitch } = await import('./send-switch.js')
+    const who = req.user?.name || req.user?.email || (req.user?.team ? 'team' : null)
+    const state = setSendSwitch(patch, who)
+    logAudit({ action: 'sending.switch', entity_type: 'setting', entity_id: 'automated_sending', metadata: patch, req })
+    res.json(state)
+  })
   app.post('/api/settings/twilio/verify', async (_req, res) => {
     const { twilioVerify } = await import('./twilio.js')
     res.json(await twilioVerify())

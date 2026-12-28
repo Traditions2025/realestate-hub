@@ -25,6 +25,7 @@ const LONG_TERM_ACTIONS = new Set(['AI_COLD_BUYER', 'AI_NURTURE_TOUCH', 'AI_REEN
 import { ensureState, isExcludedFromAutopilot } from './state.js'
 import { PHASE2_DAYS, PHASE2_LOOP_GAP } from './phase2.js'
 import { isUsHoliday, isNoEmailDay } from '../holidays.js'
+import { automatedTextsOff, automatedEmailsOff } from '../send-switch.js'
 
 const nowIso = () => new Date().toISOString()
 const plusMin = (m) => new Date(Date.now() + m * 60000).toISOString()
@@ -44,8 +45,14 @@ const NURTURE_DAYS = [2, 5, 14, 30, 60]
 // ---- drain due actions ----
 export async function runDueAiActions() {
   if (!flag('ai_followup_enabled')) return
+  // Settings switch (send-switch.js): a held channel's actions are not even claimed, so no
+  // attempt is counted and none can reach MAX_DEFERRALS and be cancelled. They wait here
+  // untouched and run when the switch goes back on.
+  const textsOff = automatedTextsOff(), emailsOff = automatedEmailsOff()
+  if (textsOff && emailsOff) return
+  const held = textsOff ? " AND action_type = 'AI_FB_AD_EMAIL'" : emailsOff ? " AND action_type != 'AI_FB_AD_EMAIL'" : ''
   let due
-  try { due = db.all("SELECT * FROM ai_scheduled_actions WHERE state='pending' AND execute_at <= ? ORDER BY execute_at ASC LIMIT 25", [nowIso()]) } catch { return }
+  try { due = db.all(`SELECT * FROM ai_scheduled_actions WHERE state='pending' AND execute_at <= ?${held} ORDER BY execute_at ASC LIMIT 25`, [nowIso()]) } catch { return }
   if (!due?.length) return
   const orch = await import('./orchestrator.js')
   for (const a of due) {

@@ -6,6 +6,7 @@ import db from './database.js'
 import { fillTemplate } from './routes/email.js'
 import { isStopStatus } from './lead-sequences.js'
 import { isUsHoliday } from './holidays.js'
+import { automatedTextsOff } from './send-switch.js'
 
 const nowIso = () => new Date().toISOString()
 const last10 = (p) => String(p || '').replace(/\D/g, '').slice(-10)
@@ -85,6 +86,7 @@ export async function runDueScheduledTexts() {
   catch { return }
   if (!due || !due.length) return
   if (isUsHoliday()) return   // US holiday — leave them scheduled; they'll fire the next non-holiday tick
+  if (automatedTextsOff()) return   // Settings switch is off: same hold. "Send now" still works.
   const { twilioConfigured } = await import('./twilio.js')
   if (!twilioConfigured()) return   // leave them scheduled; try again next tick
   for (const s of due) {

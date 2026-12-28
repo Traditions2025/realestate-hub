@@ -8,6 +8,7 @@ import { TRANSACTION_TEMPLATES, PRELISTING_TEMPLATES, fillMergeVars, buildMergeV
 import { buildDigest, sendDigest } from '../transaction-digest.js'
 import { autoEmailSuppressedReason, suppressedCampaignReason, isLeadInitiatedEmail } from '../suppressed-campaigns.js'
 import { isUsHoliday, isEmailBlackoutDay } from '../holidays.js'
+import { automatedEmailsOff, EMAILS_OFF_REASON } from '../send-switch.js'
 import { isMarketingBlocked, isSierraOptOut, markHubUnsubscribed } from '../email-optout.js'
 
 const router = Router()
@@ -803,6 +804,8 @@ export async function sendSequenceEmail(client, cfg = {}, category = null) {
   // Dec 24, 25, 31 and Jan 1, 2. Stricter than a holiday: home_value_response is a 45-day
   // sequence rather than the instant answer, so it waits too (its module defers and retries).
   if (isEmailBlackoutDay() && (category === 'home_value_response' || !isLeadInitiatedEmail(category))) return { ok: false, reason: 'holiday pause - no automated emails today (Dec 24, 25, 31, Jan 1, 2; 2026 break Dec 24 - Jan 3)' }   // "holiday" is what marks it temporary to isTransientBlock
+  // The team's Settings switch (send-switch.js): the same reach as the blackout days.
+  if (automatedEmailsOff() && (category === 'home_value_response' || !isLeadInitiatedEmail(category))) return { ok: false, reason: EMAILS_OFF_REASON }
   // Opted-out contacts are allowed through (tagged), per team policy.
   let subject = cfg.subject, body = cfg.body
   if (cfg.template_id) {
@@ -1306,7 +1309,7 @@ async function runBulkSend(client_ids, subject, body, template, allEmails = fals
   try {
     for (const id of client_ids) {
       // A send that started on Dec 23 or 30 stops at midnight rather than running into the pause.
-      if (client_ids.length > 1 && isEmailBlackoutDay()) { _bulkState.skipped++; _bulkState.done++; continue }
+      if (client_ids.length > 1 && (isEmailBlackoutDay() || automatedEmailsOff())) { _bulkState.skipped++; _bulkState.done++; continue }
       const client = db.get('SELECT * FROM clients WHERE id = ?', [Number(id)])
       // "Send to all of a lead's emails" (John, 2026-12-08): see recipientEmails. A bad main
       // address then only drops that address, not the spouse's.
@@ -1361,6 +1364,7 @@ router.post('/bulk', (req, res) => {
   if (!Array.isArray(client_ids) || client_ids.length === 0) return res.status(400).json({ error: 'client_ids required' })
   // One recipient is a person writing to one lead by hand (recommendations, listing matches).
   if (client_ids.length > 1 && isEmailBlackoutDay()) return res.status(400).json({ error: 'Emails are paused for the holidays (Dec 24, 25, 31, Jan 1, 2; this year Dec 24 - Jan 3). Nothing was sent.', holiday: true })
+  if (client_ids.length > 1 && automatedEmailsOff()) return res.status(400).json({ error: 'Automated emails are switched off in Settings, so emails to several people are paused too. Nothing was sent. One-to-one emails still work.', switched_off: true })
   // No recipient cap (Leon, 2026-11-24). The send loop is sequential either way, so a cap
   // only split the operator's work. Nothing here stops a full-list send: the audience the
   // composer passes in is the control.

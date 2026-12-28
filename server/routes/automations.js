@@ -8,6 +8,7 @@ import { suppressedCampaignReason } from '../suppressed-campaigns.js'
 import { enrollInDrip } from './drips.js'
 import { stopSequencesForClient, isStopStatus } from '../lead-sequences.js'
 import { isUsHoliday, bumpPastHolidays, isNoEmailDay, bumpPastNoEmailDays } from '../holidays.js'
+import { automatedTextsOff, automatedEmailsOff, SWITCH_RECHECK_MS } from '../send-switch.js'
 import { validateGraph, getDef, branchKeysFor, labelFor } from '../../shared/automationRegistry.js'
 
 const router = Router()
@@ -361,6 +362,12 @@ export function automationBlockedToday(type, date = new Date()) {
   if (EMAIL_ACTIONS.includes(type)) return isNoEmailDay(date)
   return MESSAGING_ACTIONS.includes(type) && isUsHoliday(date)
 }
+// The Settings switch (send-switch.js). send_drip only enrolls; the drip itself then waits
+// on the email switch, so enrolling is not held here.
+export function automationSwitchedOff(type) {
+  if (EMAIL_ACTIONS.includes(type)) return automatedEmailsOff()
+  return type === 'send_text' && automatedTextsOff()
+}
 
 // ---------------------------------------------------------------------------
 // enrollment
@@ -482,6 +489,12 @@ async function advanceEnrollment(enr) {
     if (automationBlockedToday(node.type)) {
       const resumeAt = EMAIL_ACTIONS.includes(node.type) ? bumpPastNoEmailDays(nowIso()) : bumpPastHolidays(nowIso())
       db.run('UPDATE automation_enrollments SET status=?, current_node_id=?, next_run_at=? WHERE id=?', ['active', node.id, resumeAt, enr.id])
+      return
+    }
+    // ---- the team's Settings switch is off for this channel: hold here, look again in an hour ----
+    if (automationSwitchedOff(node.type)) {
+      db.run('UPDATE automation_enrollments SET status=?, current_node_id=?, next_run_at=? WHERE id=?',
+        ['active', node.id, new Date(Date.now() + SWITCH_RECHECK_MS).toISOString(), enr.id])
       return
     }
 

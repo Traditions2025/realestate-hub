@@ -8,6 +8,7 @@ import { rule } from '../rules.js'
 import { isStopStatus } from '../lead-sequences.js'
 import { inQuietHours } from './flags.js'
 import { isUsHoliday } from '../holidays.js'
+import { automatedTextsOff, TEXTS_OFF_REASON } from '../send-switch.js'
 import { aiForbiddenReason } from './forbidden.js'
 import { suppressedCampaignReason } from '../suppressed-campaigns.js'
 
@@ -66,6 +67,9 @@ export function canSendSms(client, context = {}) {
   // No automated/campaign/AI texts on US federal holidays (Central). Manual 1:1 replies still work,
   // so you can answer a lead who texts you on a holiday.
   if (channel !== 'manual' && isUsHoliday()) return deny('US holiday — automated sends paused')
+  // The team's Settings switch (send-switch.js). Same reach as the holiday rule, except an
+  // appointment confirmation or reminder, which answers a booking the lead just made.
+  if (channel !== 'manual' && !context.appointment && automatedTextsOff()) return deny(TEXTS_OFF_REASON)
   // Cancelled/Expired connection-campaign leads: the AI never texts them at all —
   // not responsive, not proactive, not forced. The campaign's approved templates
   // (channel 'automation'/'drip') and human 1:1 sends are the only outbound paths.

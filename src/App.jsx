@@ -354,6 +354,31 @@ class ErrorBoundary extends React.Component {
 
 // Suspense fallback while a page's code downloads. A download that hangs (server not answering)
 // used to leave "Loading..." on screen forever; after 12 seconds this says so and offers a reload.
+// Shown on every page while automated texts or emails are switched off in Settings
+// (server/send-switch.js), so a pause is never forgotten. Re-checks every 5 minutes and
+// immediately when the switch is flipped on the Settings page.
+function SendingBanner() {
+  const [s, setS] = useState(null)
+  useEffect(() => {
+    const load = () => authFetch('/api/settings/sending').then(r => r.ok ? r.json() : null).then(setS).catch(() => {})
+    load()
+    const t = setInterval(load, 5 * 60 * 1000)
+    window.addEventListener('sending-switch-changed', load)
+    return () => { clearInterval(t); window.removeEventListener('sending-switch-changed', load) }
+  }, [])
+  if (!s || (!s.texts_off && !s.emails_off)) return null
+  const what = s.texts_off && s.emails_off ? 'Automated texts and emails are' : s.texts_off ? 'Automated texts are' : 'Automated emails are'
+  return (
+    <div style={{ padding: '8px clamp(12px, 3vw, 32px) 0' }}>{/* lines up with .page padding: 32px desktop, 12px phone */}
+      <div role="status" style={{ padding: '9px 14px', borderRadius: 8, background: 'rgba(245,158,11,.12)', border: '1px solid #f59e0b', fontSize: 15, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <strong style={{ color: '#b45309' }}>{what} switched off.</strong>
+        <span style={{ color: 'var(--text-muted)' }}>Plans are waiting and will continue when it is turned back on.</span>
+        <NavLink to="/settings" style={{ marginLeft: 'auto', fontWeight: 600 }}>Open Settings</NavLink>
+      </div>
+    </div>
+  )
+}
+
 function RouteLoading() {
   const [slow, setSlow] = useState(false)
   useEffect(() => { const t = setTimeout(() => setSlow(true), 12000); return () => clearTimeout(t) }, [])
@@ -548,6 +573,7 @@ export default function App() {
             </div>
           )}
         </div>
+        <SendingBanner />
         <ErrorBoundary>
         <Suspense fallback={<RouteLoading />}>
           <Routes>

@@ -398,7 +398,7 @@ async function sendApptSms(client, body) {
   // transactional: the lead booked this appointment, so the confirmation and the
   // reminder are answers to something they did, not campaign traffic. Compliance
   // (STOP / do_not_text / DNC) still applies exactly as before.
-  const gate = canSendSms(client, { channel: 'automation', transactional: true })
+  const gate = canSendSms(client, { channel: 'automation', transactional: true, appointment: true })
   if (!gate.ok) return { ok: false, reason: gate.reason }
   const { sendSms } = await import('./twilio.js')
   const r = await sendSms(client.phone, body, { statusCallback: HUB + '/api/inbox/twilio-status' })

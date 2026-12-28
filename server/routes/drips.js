@@ -3,6 +3,7 @@ import db from '../database.js'
 import { sendSequenceEmail, previewSequenceEmail, emailHardBlock } from './email.js'
 import { suppressedCampaignReason } from '../suppressed-campaigns.js'
 import { bumpPastNoEmailDays, isNoEmailDay } from '../holidays.js'
+import { automatedEmailsOff, SWITCH_RECHECK_MS } from '../send-switch.js'
 import { emailCapBlock, emailCapState, weeklyEmailCap, dailyEmailCap } from '../email-cap.js'
 import { isStopStatus } from '../lead-sequences.js'
 import { automationTasksEnabled } from '../automation-tasks.js'
@@ -293,6 +294,8 @@ async function advanceDrip(enr) {
 
   // no sends on holidays or the Dec 24 - Jan 2 blackout days — defer to the next open day
   if (isNoEmailDay(new Date())) return db.run('UPDATE drip_enrollments SET next_run_at=? WHERE id=?', [bumpPastNoEmailDays(nowIso()), enr.id])
+  // Settings switch off: hold this step and look again in an hour. Nothing is skipped.
+  if (automatedEmailsOff()) return db.run('UPDATE drip_enrollments SET next_run_at=? WHERE id=?', [new Date(Date.now() + SWITCH_RECHECK_MS).toISOString(), enr.id])
 
   // idempotency: one successful send per (enrollment, step)
   const key = `drip${enr.id}_step${idx}`
