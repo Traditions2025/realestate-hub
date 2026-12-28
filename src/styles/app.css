@@ -1591,8 +1591,13 @@ input[type="range"] {
 }
 
 @media (max-width: 768px) {
-  /* Prevent horizontal overflow */
-  html, body { overflow-x: hidden; }
+  /* Prevent horizontal overflow. CLIP, not hidden (John, 2026-12-28: "on mobile looking at
+     dashboard I can't scroll down"). `hidden` on BOTH html and body turns the body into its
+     own scroll box; a swipe lands on it, it has nothing to scroll, and the
+     overscroll-behavior: none below (no pull-to-refresh) stops the swipe passing up to the
+     page, so the page never moved. `clip` hides the overflow without making a scroll box.
+     `hidden` stays first as the fallback for browsers without clip. */
+  html, body { overflow-x: hidden; overflow-x: clip; }
   .app-layout { width: 100%; max-width: 100vw; }
 
   /* Mobile top bar visible */
