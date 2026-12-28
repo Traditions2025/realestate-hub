@@ -2,6 +2,7 @@
 // matter at least as much as the initial assignment. These walk a lead through the states
 // John listed, in order, and check it lands where it should at each step.
 import test from 'node:test'
+import './helpers/ordinary-day.mjs'   // not a date test: pin an ordinary weekday (see helper)
 import assert from 'node:assert'
 import db, { initDb } from '../server/database.js'
 

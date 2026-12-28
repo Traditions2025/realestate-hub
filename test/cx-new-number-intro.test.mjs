@@ -1,6 +1,7 @@
 // A follow-up only goes to a number that got the intro (John, 2026-12-09: Heidi Martin).
 // If the lead's current number never received a campaign text, the next send is the intro.
 import { test, mock } from 'node:test'
+import './helpers/ordinary-day.mjs'   // not a date test: pin an ordinary weekday (see helper)
 import assert from 'node:assert/strict'
 import os from 'os'
 import { join } from 'path'

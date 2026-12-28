@@ -1,6 +1,7 @@
 // HUB AI ISA tests — compliance, state machine, intent, prompts. Uses a throwaway
 // temp DB (backups dir pre-created so initDb doesn't wait on the /data mount).
 import { test } from 'node:test'
+import './helpers/ordinary-day.mjs'   // not a date test: pin an ordinary weekday (see helper)
 import assert from 'node:assert/strict'
 import os from 'os'
 import { join } from 'path'

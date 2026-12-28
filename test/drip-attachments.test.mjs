@@ -1,8 +1,13 @@
 // Drip steps that carry a PDF (FSBO Education sequence, John 2026-12-14: "the email would have the
 // attached files PDF's not as links"). SendGrid is faked: every fetch is captured here, nothing
 // leaves the machine. Fresh temp database, never the real one.
-import { test } from 'node:test'
+import { test, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
+
+// These tests are about attachments, not dates. Pin an ordinary weekday so a holiday or the
+// Dec 24 - Jan 2 no-email days cannot refuse the sends (they failed in CI from Dec 24, 2026).
+beforeEach(() => mock.timers.enable({ apis: ['Date'], now: new Date('2027-02-10T18:00:00Z') }))
+afterEach(() => mock.timers.reset())
 import os from 'os'
 import { join } from 'path'
 import { mkdirSync, writeFileSync, rmSync } from 'fs'

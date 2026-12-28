@@ -6,6 +6,7 @@
 // that conversation, never for the Off Market one. Only a takeover older than a person's
 // override is forgiven; one set later, or on a lead with no override, still blocks.
 import { test } from 'node:test'
+import './helpers/ordinary-day.mjs'   // not a date test: pin an ordinary weekday (see helper)
 import assert from 'node:assert/strict'
 import os from 'os'
 import { join } from 'path'

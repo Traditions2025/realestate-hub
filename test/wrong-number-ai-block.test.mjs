@@ -12,6 +12,7 @@
 // layer in, and pin the guard: somebody who answered on a number STILL on file
 // keeps their block exactly as before.
 import { test } from 'node:test'
+import './helpers/ordinary-day.mjs'   // not a date test: pin an ordinary weekday (see helper)
 import assert from 'node:assert/strict'
 import db, { initDb } from '../server/database.js'
 await initDb()

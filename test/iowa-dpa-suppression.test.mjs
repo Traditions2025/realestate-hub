@@ -16,6 +16,7 @@
 //      form and are waiting to hear back. Every test here has an untagged control, and
 //      the manual channels are asserted to STILL work.
 import { test } from 'node:test'
+import './helpers/ordinary-day.mjs'   // not a date test: pin an ordinary weekday (see helper)
 import assert from 'node:assert/strict'
 import db, { initDb } from '../server/database.js'
 

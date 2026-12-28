@@ -1,5 +1,6 @@
 // P0-2: unified automated-communication collision guard (policy.canAutomatedSend).
 import { test } from 'node:test'
+import './helpers/ordinary-day.mjs'   // not a date test: pin an ordinary weekday (see helper)
 import assert from 'node:assert/strict'
 import os from 'os'
 import { join } from 'path'
