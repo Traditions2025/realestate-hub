@@ -119,6 +119,8 @@ function MediaChip({ item, onRemove }) {
 const INTENT_COLORS = { 'Needs Response': '#2563eb', 'Question': '#0ea5e9', 'Scheduling Request': '#8b5cf6', 'Property Interest': '#10b981', 'High Intent': '#ef4444', 'Information Request': '#f59e0b', 'No Response Needed': '#64748b' }
 const intentBadgeStyle = (intent) => ({ fontSize: 14.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.03em', color: '#fff', background: INTENT_COLORS[intent] || '#64748b', padding: '2px 6px', borderRadius: 4, whiteSpace: 'nowrap' })
 const FOLDERS = [{ key: 'inbox', label: 'Inbox' }, { key: 'sent', label: 'Sent' }, { key: 'closed', label: 'Closed' }]
+// True when the folder/Assigned sidebar is hidden (same breakpoint as app.css).
+const sidebarHidden = () => { try { return window.matchMedia('(max-width: 768px)').matches } catch { return false } }
 const DISPOSITIONS = ['Connected', 'Left voicemail', 'No answer', 'Busy', 'Wrong number', 'Appointment set', 'Interested', 'Not interested', 'Call back later', 'Do not call']
 
 // Friendly delivery state for an outgoing text (never shows raw Twilio codes).
@@ -277,13 +279,16 @@ function useOpenAtLatest(key, lastId) {
 export default function Inbox() {
   const navigate = useNavigate()
   // Inbox filters persist across visits (so "Texts only" stays set when you come back).
-  const [folder, setFolder] = useState(() => localStorage.getItem('inbox_folder') || 'inbox')
+  // Folder and Assigned are only changeable in the sidebar, which is hidden on phones
+  // (app.css, max-width 768px). A remembered "Sent" or "Mine" there would strand the
+  // phone with no way back, so phones always open on Inbox / All (John, 2026-12-30).
+  const [folder, setFolder] = useState(() => (sidebarHidden() ? 'inbox' : localStorage.getItem('inbox_folder')) || 'inbox')
   const [unreadOnly, setUnreadOnly] = useState(() => { const v = localStorage.getItem('inbox_unreadOnly'); return v === null ? true : v === '1' })
   const [channels, setChannels] = useState(() => { try { const v = JSON.parse(localStorage.getItem('inbox_channels') || 'null'); return Array.isArray(v) && v.length ? v : ['email', 'text', 'call'] } catch { return ['email', 'text', 'call'] } })
   const [filterOpen, setFilterOpen] = useState(false)
   const [agents, setAgents] = useState([])
   const [myAgent, setMyAgent] = useState(() => localStorage.getItem('mst_agent') || '')
-  const [assignFilter, setAssignFilter] = useState(() => localStorage.getItem('inbox_assignFilter') || 'all')   // all | mine | unassigned
+  const [assignFilter, setAssignFilter] = useState(() => (sidebarHidden() ? 'all' : localStorage.getItem('inbox_assignFilter')) || 'all')   // all | mine | unassigned
   useEffect(() => { try { localStorage.setItem('inbox_folder', folder) } catch {} }, [folder])
   useEffect(() => { try { localStorage.setItem('inbox_unreadOnly', unreadOnly ? '1' : '0') } catch {} }, [unreadOnly])
   useEffect(() => { try { localStorage.setItem('inbox_channels', JSON.stringify(channels)) } catch {} }, [channels])
